@@ -2,11 +2,15 @@ const { parseLink, toApiUrl } = require('../../utils/api')
 const { findInstagramUrl } = require('../../utils/ins-url')
 const { ensureAlbumAuth, saveAll } = require('../../utils/save')
 
+/**
+ * 剪贴板读失败和剪贴板是空的是两回事：前者要让用户去开权限、手动粘贴，
+ * 后者只需要再说一句「没链接」。都返回 '' 会把前者说成后者。
+ */
 function readClipboard() {
   return new Promise((resolve) => {
     wx.getClipboardData({
-      success: (res) => resolve(res.data || ''),
-      fail: () => resolve(''),
+      success: (res) => resolve({ ok: true, text: res.data || '' }),
+      fail: () => resolve({ ok: false, text: '' }),
     })
   })
 }
@@ -59,7 +63,9 @@ Page({
   },
 
   async autoFillFromClipboard() {
-    const found = findInstagramUrl(await readClipboard())
+    const clip = await readClipboard()
+    // 自动读取失败不打扰用户，他要点「粘贴链接」时才会看到原因
+    const found = clip.ok ? findInstagramUrl(clip.text) : ''
     if (found && !this.data.url) {
       this.setData({ url: found, fromClipboard: true, canParse: true, error: '' })
     }
@@ -71,10 +77,14 @@ Page({
   },
 
   async onPasteTap() {
-    const text = await readClipboard()
-    const found = findInstagramUrl(text)
+    const clip = await readClipboard()
+    if (!clip.ok) {
+      this.setData({ error: '没允许读取剪贴板，请长按上面的输入框粘贴' })
+      return
+    }
+    const found = findInstagramUrl(clip.text)
     if (!found) {
-      this.setData({ error: text ? '剪贴板里还没有 Instagram 链接' : '剪贴板是空的' })
+      this.setData({ error: clip.text ? '剪贴板里还没有 Instagram 链接' : '剪贴板是空的' })
       return
     }
     this.setData({ url: found, fromClipboard: true, error: '', canParse: true, result: null, doneLabel: '' })
@@ -131,17 +141,26 @@ Page({
       return
     }
     try {
-      const { saved, failed, reason } = await saveAll(result.items, (current, total) => {
-        this.setData({ saveLabel: `正在保存 ${current} / ${total}` })
-      })
-      this.setData({
-        saving: false,
-        saveLabel: saveLabelFor(result),
-        doneLabel: `已保存 ${saved} 个文件${failed ? `，${failed} 个失败${reason ? `：${reason}` : ''}` : ''}`,
-      })
+      const { saved, failed, reason, needSetting } = await saveAll(
+        result.items,
+        (current, total, phase) => {
+          const label = phase === 'download' ? '正在下载' : '正在保存'
+          // 下载是并发的，还没下完第一个时不好报具体数字，先说在下几个
+          this.setData({
+            saveLabel: current > 0 ? `${label} ${current} / ${total}` : `${label} ${total} 个`,
+          })
+        },
+      )
+      const doneLabel = `已保存 ${saved} 个文件${failed ? `，${failed} 个失败${reason ? `：${reason}` : ''}` : ''}`
+      this.setData({ saving: false, saveLabel: saveLabelFor(result), doneLabel })
+      if (needSetting) {
+        // 权限中途被关掉：前面存好的数量还是要告诉用户，然后再引导去设置
+        this.guideToSettings()
+        return
+      }
       wx.showToast({
         title: failed ? `${saved} 个已保存，${failed} 个失败` : `已保存 ${saved} 个文件`,
-        icon: failed ? 'none' : 'success',
+        icon: 'none',
         duration: 2000,
       })
     } catch (err) {

@@ -1,12 +1,14 @@
 /**
  * 小程序页面逻辑测试：用 wx 模拟跑真实的 pages/index/index.js。
- * 运行： node --test tests/miniprogram
+ * 运行： node --test tests/miniprogram/index-page.test.js
+ * （必须写到底下这个文件，只写目录 `node --test tests/miniprogram` 在 Node 24/Windows 上会报错）
  */
 const test = require('node:test')
 const assert = require('node:assert')
 
 const { createWx, loadPage, parseResult } = require('./wx-mock')
 const { API_BASE_URL } = require('../../miniprogram/config')
+const { findInstagramUrl } = require('../../miniprogram/utils/ins-url')
 
 const IG_URL = 'https://www.instagram.com/reel/AbC123defXY/'
 const flush = () => new Promise((resolve) => setImmediate(resolve))
@@ -16,6 +18,58 @@ function start(options) {
   const page = loadPage(wx)
   return { page, calls, clipboard }
 }
+
+// ---------------------------------------------------------------- 链接识别
+
+test('超过 15 位的编号整条不认，绝不能截成 15 位下错内容', () => {
+  assert.strictEqual(findInstagramUrl('https://www.instagram.com/p/ABCDEFGHIJKLMNOP/'), '')
+  assert.strictEqual(findInstagramUrl('看看这个 https://www.instagram.com/reel/ABCDEFGHIJKLMNOP/ 分享'), '')
+})
+
+test('正好 15 位照样认，短的也认', () => {
+  assert.strictEqual(
+    findInstagramUrl('https://www.instagram.com/p/ABCDEFGHIJKLMNO/'),
+    'https://www.instagram.com/p/ABCDEFGHIJKLMNO/',
+  )
+})
+
+test('instagr.am 短链也要认，后端一直支持这个域名', () => {
+  assert.strictEqual(
+    findInstagramUrl('https://instagr.am/p/AbC123def/'),
+    'https://instagr.am/p/AbC123def/',
+  )
+})
+
+test('左边界：拼着 instagram 的别的域名不能截出"有效"链接', () => {
+  // 协议头改成可选之后，没有左边界就会从 notinstagram.com 里截出
+  // "instagram.com/p/AbC123def/"，用户以为粘的是自己那条。
+  assert.strictEqual(findInstagramUrl('https://notinstagram.com/p/AbC123def/'), '')
+  assert.strictEqual(findInstagramUrl('xinstagram.com/p/AbC123def/'), '')
+  assert.strictEqual(findInstagramUrl('https://instagram.com.evil.test/p/AbC123def/'), '')
+})
+
+test('网页版和小程序的两份正则必须一字不差', () => {
+  const grab = (file) => {
+    const source = require('fs').readFileSync(file, 'utf8')
+    const matched = source.match(/const (?:IG_URL_RE|INSTAGRAM_URL_RE) =\s*\/([\s\S]*?)\/i/)
+    return matched && matched[1]
+  }
+  const mp = grab(require('path').join(__dirname, '../../miniprogram/utils/ins-url.js'))
+  const web = grab(require('path').join(__dirname, '../../backend/app/web/app.js'))
+  assert.ok(mp && web, '两份正则都没抓到，检查写法是否变了')
+  assert.strictEqual(web, mp)
+})
+
+test('分享文案里没写 https:// 也认，并且补上 https://', () => {
+  assert.strictEqual(
+    findInstagramUrl('看看这个 www.instagram.com/p/AbC12_3/ 分享'),
+    'https://www.instagram.com/p/AbC12_3/',
+  )
+  assert.strictEqual(
+    findInstagramUrl('http://www.instagram.com/p/AbC123defXY/'),
+    'https://www.instagram.com/p/AbC123defXY/',
+  )
+})
 
 // ---------------------------------------------------------------- 剪贴板
 
@@ -27,6 +81,13 @@ test('打开就自动读取剪贴板里的 Instagram 链接，但不会自动解
   assert.strictEqual(page.data.fromClipboard, true)
   assert.strictEqual(page.data.canParse, true)
   assert.strictEqual(calls.request.length, 0, '不能未经用户点击就发起请求')
+})
+
+test('剪贴板文案里的链接没写 https:// 时也能自动填进输入框', async () => {
+  const { page } = start({ clipboard: '看看这个 www.instagram.com/p/AbC12_3/ 分享' })
+  page.onLoad()
+  await flush()
+  assert.strictEqual(page.data.url, 'https://www.instagram.com/p/AbC12_3/')
 })
 
 test('剪贴板不是 Instagram 链接时输入框保持空白', async () => {
@@ -52,6 +113,18 @@ test('粘贴链接按钮：剪贴板没有链接时只给一行提示', async ()
   await page.onPasteTap()
   assert.match(page.data.error, /剪贴板/)
   assert.strictEqual(calls.request.length, 0)
+})
+
+test('读剪贴板被拒绝：要说是没允许，不能骗用户说剪贴板是空的', async () => {
+  const { page, clipboard } = start({ clipboardFail: true, clipboard: '其实里面有字' })
+  page.onLoad()
+  await flush()
+  assert.strictEqual(page.data.url, '', '自动读取失败时保持安静')
+  await page.onPasteTap()
+  assert.match(page.data.error, /没允许/)
+  assert.doesNotMatch(page.data.error, /空的/)
+  assert.match(page.data.error, /粘贴/)
+  assert.ok(clipboard.value)
 })
 
 // ---------------------------------------------------------------- 解析
@@ -111,6 +184,22 @@ test('请求发不出去时提示网络问题，而不是抛异常', async () =>
   assert.strictEqual(page.data.parsing, false)
 })
 
+test('配置的后端地址被微信拦掉时，直接说要检查地址', async () => {
+  const { page } = start({ request: { failMsg: 'request:fail url not in domain list' } })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  assert.strictEqual(page.data.error, '连不上服务器，请检查 config.js 里的后端地址')
+  assert.strictEqual(page.data.parsing, false)
+})
+
+test('请求要带上超时时间和 content-type，模拟器不能把这两个字段吞掉', async () => {
+  const { page, calls } = start({ request: () => ({ statusCode: 200, data: parseResult() }) })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  assert.strictEqual(calls.request[0].timeout, 40000, '后端解析慢，超时必须传下去')
+  assert.strictEqual(calls.request[0].header['content-type'], 'application/json')
+})
+
 test('解析中重复点击不会发起第二次请求', async () => {
   let release
   const { page, calls } = start({
@@ -163,6 +252,7 @@ test('逐个下载并保存，进度写在按钮上，最后只提示一次', as
   assert.strictEqual(page.data.saving, false)
   assert.strictEqual(calls.toast.length, 1)
   assert.strictEqual(calls.toast[0].title, '已保存 2 个文件')
+  assert.strictEqual(calls.toast[0].icon, 'none', '标题超过 7 个字就不能用 success 图标')
 })
 
 test('保存过程中按钮显示「正在保存 n / 总数」', async () => {
@@ -179,6 +269,34 @@ test('保存过程中按钮显示「正在保存 n / 总数」', async () => {
   }
   await page.onSaveAll()
   assert.deepStrictEqual(seen, ['正在保存 1 / 2', '正在保存 2 / 2'])
+})
+
+test('下载阶段也要有进度，不能整段卡在准备中', async () => {
+  const seen = []
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult() }),
+    authSetting: true,
+    downloadDelay: 2,
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  const original = page.setData
+  page.setData = function (patch) {
+    if (patch && typeof patch.saveLabel === 'string') {
+      seen.push({ label: patch.saveLabel, written: calls.saveImage.length + calls.saveVideo.length })
+    }
+    return original.call(this, patch)
+  }
+  await page.onSaveAll()
+  const firstDownload = seen.findIndex((s) => s.label.startsWith('正在下载'))
+  const firstAlbum = seen.findIndex((s) => s.label.startsWith('正在保存'))
+  assert.notStrictEqual(firstDownload, -1, '下载中必须有提示')
+  assert.ok(firstDownload < firstAlbum, '下载提示要出现在第一次写相册之前')
+  assert.strictEqual(seen[firstDownload].written, 0, '报下载进度时一个文件都还没进相册')
+  assert.deepStrictEqual(
+    seen.slice(firstDownload, firstAlbum + 1).map((s) => s.label),
+    ['正在下载 2 个', '正在下载 1 / 2', '正在下载 2 / 2', '正在保存 1 / 2'],
+  )
 })
 
 test('用户之前拒绝过相册授权：先引导去设置，不下载任何文件', async () => {
@@ -300,6 +418,66 @@ test('还没有解析结果时点保存什么都不发生', async () => {
   const { page, calls } = start({ authSetting: true })
   await page.onSaveAll()
   assert.strictEqual(calls.downloadFile.length, 0)
+})
+
+test('相册权限存到一半被关掉：已存好的数量还是要告诉用户，再去引导设置', async () => {
+  const items = Array.from({ length: 3 }, (_, i) => ({ type: 'image', url: `https://x/media/t${i}`, index: i }))
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult({ items }) }),
+    authSetting: true,
+    saveDenyAfter: 1,
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  await page.onSaveAll()
+  assert.strictEqual(calls.saveImage.length, 2, '第二个文件试过了，权限已经没了')
+  assert.strictEqual(page.data.doneLabel, '已保存 1 个文件', '不能因为报错就把已保存的数量丢掉')
+  assert.strictEqual(page.data.saving, false)
+  assert.strictEqual(calls.modal.length, 1)
+  assert.strictEqual(calls.modal[0].title, '需要相册权限')
+  assert.strictEqual(calls.toast.length, 0, '已经弹了设置框，不用再叠一个提示')
+})
+
+test('相册认不出文件格式：说清楚是格式问题，不是网络问题', async () => {
+  const items = [{ type: 'image', url: 'https://x/media/t0', index: 0 }]
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult({ type: 'image', items }) }),
+    authSetting: true,
+    saveFailsWith: 'filetype',
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  await page.onSaveAll()
+  assert.strictEqual(calls.saveImage.length, 1)
+  assert.strictEqual(page.data.doneLabel, '已保存 0 个文件，1 个失败：相册认不出文件格式')
+})
+
+test('下载说成功但没给文件路径：算失败，不能写相册', async () => {
+  const items = [{ type: 'image', url: 'https://x/media/t0', index: 0 }]
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult({ type: 'image', items }) }),
+    authSetting: true,
+    downloadNoTempFile: true,
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  await page.onSaveAll()
+  assert.strictEqual(calls.saveImage.length, 0)
+  assert.strictEqual(page.data.doneLabel, '已保存 0 个文件，1 个失败：下载没拿到文件')
+})
+
+test('下载地址被域名白名单拦掉时，说的是被拦不是没下完', async () => {
+  const items = [{ type: 'image', url: 'https://x/media/t0', index: 0 }]
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult({ type: 'image', items }) }),
+    authSetting: true,
+    downloadFailMsg: 'downloadFile:fail url not in domain list',
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  await page.onSaveAll()
+  assert.strictEqual(calls.saveImage.length, 0)
+  assert.match(page.data.doneLabel, /下载地址被拦/)
 })
 
 // ---------------------------------------------------------------- 清空

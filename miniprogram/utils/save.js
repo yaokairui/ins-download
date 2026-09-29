@@ -42,9 +42,9 @@ function download(item) {
       url,
       timeout: 180000,
       success(res) {
-        // wx.downloadFile 把结果放在 tempFilePath；只有调用方自己传了 filePath
-        // 时才会回显 filePath。只认后者会把成功的下载判成失败。
-        const saved = res.tempFilePath || res.filePath
+        // wx.downloadFile 的结果只在 tempFilePath 里，没有 filePath 这个字段。
+        // 之前顺着模拟数据写了 res.filePath，真机上等于把成功的下载判成失败。
+        const saved = res.tempFilePath
         if (res.statusCode === 200 && saved) {
           resolve(saved)
         } else if (res.statusCode === 413) {
@@ -99,10 +99,13 @@ const DOWNLOAD_CONCURRENCY = 3
 /**
  * 并发把文件下到本地。串行下载是图集慢的主因（6 张图要等 6 次往返），
  * 3 路并发能把总时间压到接近最慢那一张。
+ * 下载进度也报出去——隧道慢的时候这几秒整段卡在「准备中」，用户以为没反应。
  */
-async function downloadAll(items) {
+async function downloadAll(items, onProgress) {
   const results = new Array(items.length)
   let next = 0
+  let done = 0
+  onProgress(0, items.length, 'download')
   const workers = Array.from(
     { length: Math.min(DOWNLOAD_CONCURRENCY, items.length) },
     async () => {
@@ -114,6 +117,8 @@ async function downloadAll(items) {
         } catch (error) {
           results[index] = { error }
         }
+        done += 1
+        onProgress(done, items.length, 'download')
       }
     },
   )
@@ -124,27 +129,33 @@ async function downloadAll(items) {
 /**
  * 先并发下载，再按 Instagram 的原始顺序逐个写相册（iOS 并发写相册不稳，
  * 而且顺序写入才能保证相册里的排列和图集一致）。
- * 授权被拒绝时抛出，让页面引导去设置；单个文件失败只计数，不中断整批。
+ * 单个文件失败只计数，不中断整批。
+ * 相册权限中途被关掉时不再往外抛：已经存好的数量对用户有用，
+ * 所以带着 saved 数量和 needSetting 一起返回，由页面两头都说到。
  */
 async function saveAll(items, onProgress) {
-  const downloaded = await downloadAll(items)
+  const downloaded = await downloadAll(items, onProgress)
   let saved = 0
   let failed = 0
   let reason = ''
+  let needSetting = false
   for (let index = 0; index < items.length; index += 1) {
-    onProgress(index + 1, items.length)
+    onProgress(index + 1, items.length, 'album')
     const entry = downloaded[index]
     try {
       if (entry.error) throw entry.error
       await writeToAlbum(entry.path, items[index].type)
       saved += 1
     } catch (err) {
-      if (err && err.needSetting) throw err
+      if (err && err.needSetting) {
+        needSetting = true
+        break
+      }
       failed += 1
       if (!reason) reason = (err && err.message) || '保存失败'
     }
   }
-  return { saved, failed, reason }
+  return { saved, failed, reason, needSetting }
 }
 
 module.exports = { ensureAlbumAuth, saveAll }

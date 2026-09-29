@@ -77,8 +77,21 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 curl http://127.0.0.1:8000/healthz
 ```
 
-本地调试想省事，可以复制 `.env.example` 为 `.env`，把 `RATE_LIMIT_ENABLED` 设成 `false`。
-`SECRET_KEY` 上线前**必须**换成长随机串（它决定媒体 token 能不能被伪造）。
+本地调试想省事，可以复制 `backend/.env.example` 为 `backend/.env`，把 `RATE_LIMIT_ENABLED` 设成 `false`。
+注意文件名和位置：**只有 `backend/.env` 会被读取**，放在仓库根目录是无效的。
+
+`SECRET_KEY` 上线前**必须**换成长随机串（它决定媒体 token 能不能被伪造）。现在后端会自己把关：
+不开 `DEBUG` 时，如果密钥还是源码里的默认值或短于 32 字符，启动会直接报错退出，而不是悄悄用弱密钥跑起来。
+
+只要可能开隧道，启动命令就固定带 `--no-proxy-headers`：
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers
+```
+
+因为 uvicorn 默认会拿 `X-Forwarded-For` **最左边**那一跳改写"客户端 IP"，而那个值是访问者随便填的——
+限流就会被人用假 IP 绕过去。关掉它之后，直连时看到的才是真地址；走隧道的请求由代码认
+Cloudflare 自己写的 `cf-connecting-ip`，客户端改不了。
 
 ## 2. 微信开发者工具里跑
 
@@ -103,7 +116,7 @@ curl http://127.0.0.1:8000/healthz
 
 1. 后端绑到局域网。**下面这条是绝对路径，在任何文件夹里粘贴都能跑**（不用先 cd）：
    ```
-   E:\project\ins\backend\.venv\Scripts\uvicorn.exe --app-dir E:\project\ins\backend app.main:app --host 0.0.0.0 --port 8000
+   E:\project\ins\backend\.venv\Scripts\uvicorn.exe --app-dir E:\project\ins\backend app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers
    ```
    看到 `INFO ins resolver=parth-dl ready` 就是起来了，这个窗口别关。
    Windows 弹防火墙询问时，勾选两个网络再点「允许访问」，否则手机连不上。
@@ -139,7 +152,7 @@ cloudflared tunnel --url http://127.0.0.1:8000
 ### 放假回来重启清单（就这 3 步）
 
 1. 起后端（绝对路径，在哪粘贴都能跑）：
-   `E:\project\ins\backend\.venv\Scripts\uvicorn.exe --app-dir E:\project\ins\backend app.main:app --host 0.0.0.0 --port 8000`
+   `E:\project\ins\backend\.venv\Scripts\uvicorn.exe --app-dir E:\project\ins\backend app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers`
 2. 起隧道：`cloudflared tunnel --url http://127.0.0.1:8000`，抄下新的 https 地址
 3. 改 `config.js` 那一行 → 开发者工具重新编译 → 手机重新进一次
 
@@ -243,14 +256,39 @@ INS_PRIVATE_TEST_URL="https://www.instagram.com/p/私密帖子/" python scripts/
 
 1. **私密内容识别不精确。** Instagram 对匿名请求把「私密」「已删除」「地区限制」「风控拦截」统一回 401/404，parth-dl 拿不到可区分的信号。代码里只有在返回文案明确出现「account is private」等字样时才提示「暂不支持私密内容」，其余情况统一提示「暂时解析失败，请稍后再试」。要精确区分必须登录，而登录不在 v1 范围内。
 2. **不支持 Stories / Highlights / 主页链接**，识别到就直接给对应提示。
-3. **CDN 边缘节点受网络影响。** Instagram 给的直链指向随机的 `scontent-xxx.cdninstagram.com` 边缘节点；本机如果通过代理/伪 DNS 访问，个别节点可能连不通（已加一次重试兜住抖动，实测通过）。部署到能正常直连 Instagram 的服务器后不受影响。
-4. **媒体是整段读进内存再转发的**，默认单文件上限 120MB、并发 8，用 `MAX_MEDIA_BYTES` / `MEDIA_MAX_CONCURRENT` 调。对个人自用足够，多人并发要改成流式转发。
+3. **CDN 边缘节点受网络影响。** Instagram 给的直链指向随机的 `scontent-xxx.cdninstagram.com` 边缘节点；本机如果通过代理/伪 DNS 访问，个别节点可能连不通（已加一次重试兜住抖动，实测通过）。2026-09-29 实测确认：同一图集里指向 `scontent-tpe5-1` 的两张图**稳定 502**，绕过后端直接请求同一个直链也一样连不上——是这台机器的网络到那个节点不通，不是代码问题；而且 parth-dl 每个条目只给一条直链，没有备选地址可退。部署到能正常直连 Instagram 的服务器后不受影响。
+4. **媒体是整段读进内存再转发的**，默认单文件上限 120MB、并发 4（名额会一直占到文件发完为止，所以最坏内存 ≈ 4×120MB），用 `MAX_MEDIA_BYTES` / `MEDIA_MAX_CONCURRENT` 调。对个人自用足够，多人并发要改成边下边传。
 5. **限流是单进程的**，多 worker 时各算各的；`SECRET_KEY` 不一致会导致 token 跨实例失效（这是有意的，见第 5 节）。
 6. **token 30 分钟过期。** 解析完放着不保存，之后再点保存会提示「链接已失效，请重新解析」，重新点一次解析即可。
 7. **没有下载历史/收藏/多任务队列**，一次只处理一条链接。
 8. **iPhone 真机已验证通过**：单图、公开 Reels 视频（0:58 那条能正常播放）、5 图 + 1 视频混排图集，全部存进相册且顺序与 Instagram 一致。「预览」和「真机调试」两种方式都跑通了。
 9. **走 Cloudflare 免费隧道会明显变慢**，实测同一张 186KB 图：本机直连 2.5 秒，走隧道 13.3 秒；6.4MB 的 Reel 走隧道要 107 秒（隧道吞吐只有 14~60 KB/s）。所以**在家一律用局域网地址**，隧道只在出门时开。
 10. parth-dl 自身依赖 Instagram 的匿名接口，**接口一变就可能整体失效**——那时只需在 `resolvers/` 下加一个新实现，其他代码不用动。
+
+---
+
+## 公网暴露的安全边界（2026-09-29 对抗性审查结论）
+
+后端会通过隧道被陌生人访问，所以按"攻击者已知网址"的前提做过一轮逐项审查，修掉 25 处缺陷（后端 12 处、两端客户端 13 处）。
+**知情后仍然保留的取舍**（不是漏掉，是刻意不做）：
+
+- **没有登录/口令。** 谁拿到网址谁就能用。这是"不给别人麻烦、也不为自己麻烦"的选择，代价是链接不要发到公开场合。
+- **拿到媒体地址的人能解出 Instagram 直链。** token 正文只是 base64 + 签名，不是密文。能拿到 token 的人本来就是刚解析过这条帖子的人，所以不额外加密（要加密得引入新依赖）。
+- **限流按人算，额度是解析 20 次/分钟、下载 300 次/分钟。** 超了统一提示"操作太频繁了"。
+
+已经堵上的，列在这里防止以后改回去：
+
+| 位置 | 曾经的问题 |
+|------|------------|
+| `config.py` | `.env` 找错目录导致公网服务一直用源码里写死的密钥签 token；现在密钥过弱会直接拒绝启动 |
+| `rate_limit.py` | 认 `X-Forwarded-For` 最左一跳 → 换假 IP 就能无限解析；现在只认 Cloudflare 写的 `cf-connecting-ip`，`limit=0` 由"全放行"改成"全拦截"，key 数量有硬上限 |
+| `routes.py` | 解析没有并发上限，一个人就能把线程池占满连网页都打不开；现在超出返回 503 |
+| `routes.py` | 下载名额只圈住"取"，慢客户端可以无限堆内存；现在名额占到文件发完 |
+| `media_proxy.py` | 没有整请求死线，卡住的边缘节点能永久占名额；重试还会把名额再占一轮 |
+| `media_proxy.py` | 字节嗅探是"前 12 字节里出现就算"，`{"BM":true}` 能冒充 PNG；现在按位置判断，且 `bytes=0-1` 这种短分片不再被误判成 415 |
+| `parthdl.py` | parth-dl 换个字段类型就 500；现在统一降级成一句中文提示 |
+| 两处客户端正则 | 编号超 15 位被默默截断 → 下到另一条帖子；现在整条不认，并补了左边界（`notinstagram.com` 不再被认成有效链接）和 `instagr.am` 支持 |
+
 
 ---
 

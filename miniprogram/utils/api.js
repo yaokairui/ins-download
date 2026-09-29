@@ -2,6 +2,9 @@ const { API_BASE_URL } = require('../config')
 
 const NETWORK_ERROR = '网络出了点问题，请重试'
 const UNKNOWN_ERROR = '暂时解析失败，请稍后再试'
+// 隧道重启后随机域名会变，config.js 没跟着改时微信是直接拦掉的，
+// 这种情况必须说清楚是地址的问题，不然大半夜只会看到一句「网络出了点问题」。
+const DOMAIN_ERROR = '连不上服务器，请检查 config.js 里的后端地址'
 
 function request(path, data, method) {
   return new Promise((resolve, reject) => {
@@ -20,7 +23,13 @@ function request(path, data, method) {
         const message = res.data && res.data.message
         reject(new Error(message || (res.statusCode >= 500 ? UNKNOWN_ERROR : NETWORK_ERROR)))
       },
-      fail() {
+      fail(err) {
+        const detail = (err && err.errMsg) || ''
+        // 「域名没配」和「网线断了」是两个完全不同的处理动作，不能都说成网络问题
+        if (/domain|合法域名|url\s*not\s*in/i.test(detail)) {
+          reject(new Error(DOMAIN_ERROR))
+          return
+        }
         reject(new Error(NETWORK_ERROR))
       },
     })
@@ -40,4 +49,4 @@ function toApiUrl(absoluteUrl) {
   return API_BASE_URL + path
 }
 
-module.exports = { parseLink, toApiUrl, NETWORK_ERROR, UNKNOWN_ERROR }
+module.exports = { parseLink, toApiUrl, NETWORK_ERROR, UNKNOWN_ERROR, DOMAIN_ERROR }

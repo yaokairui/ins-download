@@ -8,12 +8,18 @@ const resultEl = document.getElementById('result')
 const summaryEl = document.getElementById('summary')
 const gridEl = document.getElementById('grid')
 
+// 与 miniprogram/utils/ins-url.js 保持一致，改这里也要改那边。
+// 三个守卫缺一不可：开头的左边界防止从 notinstagram.com 里截出"有效"链接
+// （协议头可选之后尤其需要；不用 (?<!…) 是因为老 iOS 不支持后行断言）；
+// instag(?:ram\.com|r\.am) 对应后端接受的两个域名；结尾的 (?![A-Za-z0-9_-])
+// 让超过 15 位的编号整条不认，而不是默默截成前 15 位下成另一条帖子。
 const IG_URL_RE =
-  /https?:\/\/(?:www\.|m\.)?instagr(?:am|r)\.[a-z]{2,6}\/(?:p|reel|reels|tv|s)\/[A-Za-z0-9_-]{2,15}\/?/i
+  /(^|[^A-Za-z0-9._-])((?:https?:\/\/)?(?:www\.|m\.)?instag(?:ram\.com|r\.am)\/(?:p|reel|reels|tv|s)\/[A-Za-z0-9_-]{2,15}(?![A-Za-z0-9_-])\/?)/i
 
 function findInstagramUrl(text) {
   const matched = String(text || '').match(IG_URL_RE)
-  return matched ? matched[0] : ''
+  if (!matched) return ''
+  return `https://${matched[2].replace(/^https?:\/\//i, '')}`
 }
 
 function setError(message) {
@@ -27,18 +33,44 @@ function syncButtons() {
   clearBtn.hidden = !hasUrl
 }
 
+// 后端解析本身最多 25 秒，这里给 45 秒：隧道卡住时按钮不能一直写「解析中」。
+const PARSE_TIMEOUT_MS = 45000
+
 async function parseLink(url) {
-  const response = await fetch('/api/instagram/parse', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ url }),
-  })
-  const body = await response.json().catch(() => null)
-  if (!response.ok) {
-    // 后端已经把错误翻译成人话了，直接用它给的文案
-    throw new Error((body && body.message) || '暂时解析失败，请稍后再试')
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), PARSE_TIMEOUT_MS)
+  try {
+    const response = await fetch('/api/instagram/parse', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url }),
+      signal: controller.signal,
+    })
+    const body = await response.json().catch(() => null)
+    if (!response.ok) {
+      // 后端已经把错误翻译成人话了，直接用它给的文案
+      throw new Error((body && body.message) || '暂时解析失败，请稍后再试')
+    }
+    return body
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      throw new Error('等太久了，请再试一次')
+    }
+    throw error
+  } finally {
+    clearTimeout(timer)
   }
-  return body
+}
+
+/**
+ * 后端给的是绝对地址，但那个地址是从请求的 Host 头拼出来的，可能被伪造。
+ * 只取路径，重新拼成当前站点，手机加载的内容就一定还在本机。
+ */
+function toSameOriginUrl(absoluteUrl) {
+  const withoutOrigin = String(absoluteUrl || '')
+    .replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '')
+    .replace(/^\/+/, '/')
+  return `${window.location.origin}${withoutOrigin || '/'}`
 }
 
 function summaryText(data) {
@@ -58,8 +90,9 @@ function renderItem(item, index, total) {
   const box = document.createElement('div')
   box.className = 'item'
 
+  const url = toSameOriginUrl(item.url)
   const media = document.createElement(item.type === 'video' ? 'video' : 'img')
-  media.src = item.url
+  media.src = url
   if (item.type === 'video') {
     media.controls = true
     media.playsInline = true
@@ -78,8 +111,8 @@ function renderItem(item, index, total) {
 
   const download = document.createElement('a')
   download.className = 'download'
-  download.href = `${item.url}?dl=1`
-  download.download = item.url.split('/').pop() || 'media'
+  download.href = `${url}?dl=1`
+  download.download = url.split('/').pop() || 'media'
   download.textContent = '下载'
 
   bar.append(order, download)
@@ -152,19 +185,6 @@ clearBtn.addEventListener('click', () => {
   urlInput.focus()
 })
 
-// 打开页面时安静地试一次剪贴板；iOS 要求先有用户操作，被拒就算了
-if (navigator.clipboard && navigator.clipboard.readText) {
-  navigator.clipboard
-    .readText()
-    .then((text) => {
-      const found = findInstagramUrl(text)
-      if (found && !urlInput.value) {
-        urlInput.value = found
-        hintEl.textContent = '已读取剪贴板'
-        syncButtons()
-      }
-    })
-    .catch(() => {})
-}
-
+// 打开页面时不读剪贴板：iOS 没有用户操作根本读不到，桌面 Chrome 还会莫名弹一次
+// 「xxx 想读取你的剪贴板」。要读就点上面的「粘贴链接」，也不自动解析。
 syncButtons()

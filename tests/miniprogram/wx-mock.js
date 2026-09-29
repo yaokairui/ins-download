@@ -24,8 +24,27 @@ function createWx(options = {}) {
   const clipboard = { value: options.clipboard || '' }
   const authState = options.authSetting // true | false | undefined
 
+  // 相册写入的真实失败原因有好几种，以前只能测到其中一种，
+  // 剩下几个分支一直是 unreachable 的，所以「22 个测试全绿」也会漏掉真机坏掉的 iPhone。
+  // saveDenyAfter = 前 N 次先存成功，第 N+1 次开始报没权限（模拟权限中途被关掉）。
+  let albumWrites = 0
+  function albumFailError(api) {
+    if (options.saveDenyAfter !== undefined && albumWrites >= options.saveDenyAfter) {
+      return { errMsg: `${api}:fail auth deny` }
+    }
+    if (options.saveFailsWith === 'deny') return { errMsg: `${api}:fail auth deny` }
+    if (options.saveFailsWith === 'filetype') return { errMsg: `${api}:fail invalid file type` }
+    if (options.saveFailsWith === 'error') return { errMsg: `${api}:fail system error` }
+    return null
+  }
+
   const wx = {
-    getClipboardData({ success }) {
+    getClipboardData({ success, fail }) {
+      // 真机上用户拒绝过剪贴板授权就会走 fail，不能永远成功
+      if (options.clipboardFail) {
+        fail({ errMsg: 'getClipboardData:fail auth deny' })
+        return
+      }
       success({ data: clipboard.value })
     },
     setClipboardData({ data }) {
@@ -42,11 +61,16 @@ function createWx(options = {}) {
         success({})
       }
     },
-    request({ url, method, data, success, fail }) {
-      calls.request.push({ url, method, body: data })
+    request({ url, method, data, timeout, header, success, fail }) {
+      // 调用方给的 timeout 和 header 也要照实记下来，不然测试看不到它们有没有传
+      calls.request.push({ url, method, body: data, timeout, header })
       const handler = options.request
       if (handler && handler.networkError) {
-        fail({ errMsg: 'request:fail' })
+        fail({ errMsg: handler.failMsg || 'request:fail' })
+        return
+      }
+      if (handler && handler.failMsg) {
+        fail({ errMsg: handler.failMsg })
         return
       }
       const done = (res) => success({ statusCode: res.statusCode || 200, data: res.data })
@@ -54,7 +78,7 @@ function createWx(options = {}) {
       if (outcome && typeof outcome.then === 'function') outcome.then(done)
       else done(outcome)
     },
-    downloadFile({ url, filePath, success, fail }) {
+    downloadFile({ url, success, fail }) {
       const which = calls.downloadFile.length + 1
       calls.downloadFile.push(url)
       calls.inFlight += 1
@@ -63,27 +87,34 @@ function createWx(options = {}) {
       setTimeout(() => {
         calls.inFlight -= 1
         if (Array.isArray(options.downloadFails) && options.downloadFails.includes(which)) {
-          fail({ errMsg: 'downloadFile:fail abort' })
+          fail({ errMsg: options.downloadFailMsg || 'downloadFile:fail abort' })
+          return
+        }
+        if (options.downloadFailMsg) {
+          fail({ errMsg: options.downloadFailMsg })
           return
         }
         const status = options.downloadStatus || 200
-        // 真实接口把结果放在 tempFilePath；传了 filePath 才原样回显。
         // 文件名带上 URL 尾巴，这样能断言"哪个文件对应哪个内容"没有错位。
         const tail = String(url).split('/').pop() || `file${which}`
-        const result = { statusCode: status, tempFilePath: `wxfile://tmp/${tail}` }
-        if (filePath) result.filePath = filePath
+        // 真实接口只给 tempFilePath，不会回显调用方传的 filePath
+        const result = { statusCode: status }
+        if (!options.downloadNoTempFile) result.tempFilePath = `wxfile://tmp/${tail}`
         success(result)
       }, options.downloadDelay || 0)
     },
     saveImageToPhotosAlbum({ filePath, success, fail }) {
       calls.saveImage.push(filePath)
-      if (options.saveFailsWith === 'deny') fail({ errMsg: 'saveImageToPhotosAlbum:fail auth deny' })
+      const err = albumFailError('saveImageToPhotosAlbum')
+      albumWrites += 1
+      if (err) fail(err)
       else success({})
     },
     saveVideoToPhotosAlbum({ filePath, success, fail }) {
       calls.saveVideo.push(filePath)
-      if (options.saveFailsWith === 'deny') fail({ errMsg: 'saveVideoToPhotosAlbum:fail auth deny' })
-      else if (options.saveFailsWith === 'error') fail({ errMsg: 'saveVideoToPhotosAlbum:fail system error' })
+      const err = albumFailError('saveVideoToPhotosAlbum')
+      albumWrites += 1
+      if (err) fail(err)
       else success({})
     },
     previewMedia({ sources, current }) {
