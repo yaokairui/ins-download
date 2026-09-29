@@ -47,18 +47,22 @@ _HOST_SAFE_RE = re.compile(r"^[a-z0-9._-]+$")
 _FILENAME_SAFE = re.compile(r"[^A-Za-z0-9._-]")
 FILENAME_MAX = 80
 
-_MAGIC = {
-    "image": (
-        b"\xff\xd8\xff",   # jpeg
-        b"\x89PNG",        # png
-        b"GIF8",           # gif
-        b"RIFF",           # webp
-        b"BM",             # bmp
-        b"II*\x00",        # tiff
-        b"MM\x00*",        # tiff be
-    ),
-    "video": (b"ftyp", b"\x1a\x45\xdf\xa3"),  # mp4/mov at offset 4, webm
-}
+
+def _looks_like_image(head: bytes) -> bool:
+    return (
+        head[:3] == b"\xff\xd8\xff"            # jpeg
+        or head[:8] == b"\x89PNG\r\n\x1a\n"    # png, whole 8-byte signature
+        or head[:6] in (b"GIF87a", b"GIF89a")
+        or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+    )
+
+
+def _looks_like_video(head: bytes) -> bool:
+    return (
+        head[:4] == b"\x1a\x45\xdf\xa3"        # webm / matroska
+        or head[:4] == b"OggS"
+        or head[4:8] in (b"ftyp", b"styp", b"moov", b"mdat")  # iso-bmff family
+    )
 
 
 @dataclass(frozen=True)
@@ -167,6 +171,9 @@ def upstream_headers(range_header: str | None) -> dict[str, str]:
         # Ask for JPEG/MP4 explicitly: WeChat's album savers are happiest with
         # those, and Instagram will happily serve WebP if we let it.
         "Accept": "image/jpeg,image/png;q=0.9,video/mp4;q=0.9,*/*;q=0.5",
+        # aiter_raw() hands back the *undecoded* body, so a gzipped answer would
+        # fail the magic check below and turn a good file into a 415.
+        "Accept-Encoding": "identity",
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.instagram.com/",
     }
@@ -184,10 +191,14 @@ def _status_to_error(status: int) -> Exception:
     return MediaFetchError(detail=f"upstream {status}")
 
 
-def _sniff_ok(head: bytes, media_type: str, content_type: str) -> bool:
-    if content_type.split(";")[0].strip().lower() not in CONTENT_TYPES[media_type]:
-        return False
-    return any(magic in head[:12] or head.startswith(magic) for magic in _MAGIC[media_type])
+def _content_type_ok(media_type: str, content_type: str) -> bool:
+    return content_type.split(";")[0].strip().lower() in CONTENT_TYPES[media_type]
+
+
+def _magic_ok(head: bytes, media_type: str) -> bool:
+    # Position-aware on purpose: an earlier "any of these bytes appear in the
+    # first 12" test accepted b'{"BM":true}' as a PNG and b"<html ftypzzz" as MP4.
+    return _looks_like_image(head) if media_type == "image" else _looks_like_video(head)
 
 
 async def read_response(response: httpx.Response, max_bytes: int) -> list[bytes]:
@@ -270,8 +281,12 @@ async def _fetch_once(target: MediaTarget, settings: Settings, client: httpx.Asy
         raise MediaFetchError(detail="empty body")
     if status == 206 and not target.range_header:
         raise MediaFetchError(detail="unexpected partial response")
-    if not _sniff_ok(head_of(chunks), target.media_type, content_type):
+    if not _content_type_ok(target.media_type, content_type):
         raise UnsupportedMediaTypeError(detail=f"content-type={content_type!r}")
+    # A range window can be far too short to carry a signature (iPhone Safari
+    # asks for bytes=0-1 while scrubbing video), so only full bodies are sniffed.
+    if status != 206 and not _magic_ok(head_of(chunks), target.media_type):
+        raise UnsupportedMediaTypeError(detail=f"magic mismatch for {target.media_type}")
     if status != 206:
         content_range = ""
 

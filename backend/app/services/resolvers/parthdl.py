@@ -47,11 +47,38 @@ def extension_for(source_url: str, media_kind: str) -> str:
     return ".jpg" if media_kind == "image" else ".mp4"
 
 
+def _int_or_none(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _float_or_none(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    # Instagram sometimes hands back a numeric string; the DTO declares a number.
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pixels(value) -> int | None:
+    number = _float_or_none(value)
+    return int(number) if number is not None and number > 0 else None
+
+
 def pick_best(formats: list[dict]) -> dict | None:
     usable = [f for f in formats if isinstance(f, dict) and f.get("url")]
     if not usable:
         return None
-    return max(usable, key=lambda f: (f.get("width") or 0) * (f.get("height") or 0))
+
+    def area(f: dict) -> int:
+        width = _float_or_none(f.get("width")) or 0
+        height = _float_or_none(f.get("height")) or 0
+        return int(width) * int(height)
+
+    return max(usable, key=area)
 
 
 def normalize_info(info: dict) -> ResolvedMedia:
@@ -77,9 +104,9 @@ def normalize_info(info: dict) -> ResolvedMedia:
                 type=media_type,
                 source_url=best["url"],
                 index=len(items),
-                width=best.get("width"),
-                height=best.get("height"),
-                duration=info.get("duration") if media_type == "video" else None,
+                width=_pixels(best.get("width")),
+                height=_pixels(best.get("height")),
+                duration=_float_or_none(info.get("duration")) if media_type == "video" else None,
             )
         )
 
@@ -95,15 +122,15 @@ def normalize_info(info: dict) -> ResolvedMedia:
         kind = items[0].type
 
     title = (info.get("title") or "").strip()[:300] or None
-    uploader = str(info.get("uploader") or "").strip() or None
-    duration = info.get("duration")
+    uploader = str(info.get("uploader") or "").strip()[:100] or None
     return ResolvedMedia(
-        shortcode=str(info.get("id") or "unknown"),
+        # Capped because it also becomes the download filename prefix.
+        shortcode=str(info.get("id") or "unknown")[:64],
         type=kind,  # type: ignore[arg-type]
         items=items,
         uploader=uploader,
         title=title,
-        duration=duration if isinstance(duration, (int, float)) else None,
+        duration=_float_or_none(info.get("duration")),
     )
 
 
@@ -125,6 +152,11 @@ class ParthDlResolver(InstagramResolver):
 
         try:
             info = self._factory().get_info(url)
+            if not isinstance(info, dict):
+                raise ParseFailedError(detail=f"info is {type(info).__name__}")
+            # Normalising inside the try: a shape parth-dl changed under us must
+            # surface as one clean Chinese sentence, not a 500 with a traceback.
+            return normalize_info(info)
         except ValidationError as exc:
             raise InvalidUrlError(detail=str(exc)) from exc
         except RateLimitError as exc:
@@ -138,10 +170,6 @@ class ParthDlResolver(InstagramResolver):
             raise
         except Exception as exc:  # never surface a library traceback
             raise ParseFailedError(detail=str(exc)) from exc
-
-        if not isinstance(info, dict):
-            raise ParseFailedError()
-        return normalize_info(info)
 
 
 def _is_timeout(text: str) -> bool:

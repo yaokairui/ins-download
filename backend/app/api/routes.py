@@ -23,9 +23,10 @@ from ..utils.urls import parse_instagram_url
 logger = logging.getLogger("ins.api")
 router = APIRouter()
 
-# Only a plain "bytes=0-1023" style request is forwarded upstream; anything
-# fancier is dropped so the CDN sees a simple GET.
-RANGE_RE = re.compile(r"^bytes=\d*-\d*$")
+# Only a plain "bytes=0-1023" or open-ended "bytes=500-" / "bytes=-200" request is
+# forwarded upstream; anything fancier (multi-range, the meaningless "bytes=-")
+# is dropped so the CDN sees a simple GET.
+RANGE_RE = re.compile(r"^bytes=(?:\d+-\d*|-\d+)$")
 
 
 def base_url(request: Request, settings: Settings) -> str:

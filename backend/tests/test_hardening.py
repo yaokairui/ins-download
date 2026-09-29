@@ -373,3 +373,162 @@ def test_a_timeout_is_not_retried():
 
     asyncio.run(scenario())
     assert len(calls) == 1, "a stalled read must not double the time a slot is held"
+
+
+# ---------------------------------------------------------------------------
+# F8 — a shape change inside parth-dl became a 500 instead of a clean refusal
+# ---------------------------------------------------------------------------
+class _FakeDownloader:
+    def __init__(self, info) -> None:
+        self._info = info
+
+    def get_info(self, url: str):
+        return self._info
+
+
+def _resolver_returning(info):
+    from app.services.resolvers.parthdl import ParthDlResolver
+
+    return ParthDlResolver(downloader_factory=lambda: _FakeDownloader(info))
+
+
+def _image_info(width="1080", height="1350", duration="8.0"):
+    return {
+        "id": "AbC123def",
+        "type": "image",
+        "uploader": "nasa",
+        "duration": duration,
+        "entries": [
+            {"kind": "image", "formats": [{"url": CDN_IMAGE, "width": width, "height": height}]}
+        ],
+    }
+
+
+@pytest.mark.parametrize("broken", [
+    {"id": "x", "type": "image", "entries": 5},
+    {"id": "x", "type": "image", "entries": [{"kind": "image", "formats": "nope"}]},
+    "not-a-dict",
+    None,
+])
+def test_broken_resolver_shapes_raise_a_user_safe_error(broken):
+    from app.errors import AppError
+
+    with pytest.raises(AppError) as excinfo:
+        _resolver_returning(broken).resolve("https://www.instagram.com/p/AbC123def/")
+    assert excinfo.value.status < 500, "must not surface as a 500"
+
+
+def test_numeric_strings_from_the_resolver_are_coerced():
+    media = _resolver_returning(_image_info()).resolve("https://www.instagram.com/p/AbC123def/")
+    assert media.items[0].width == 1080
+    assert media.items[0].height == 1350
+    assert media.duration == 8.0
+
+
+def test_garbage_dimensions_become_none_instead_of_a_validation_error():
+    media = _resolver_returning(_image_info(width=[1, 2], height={"a": 1})).resolve(
+        "https://www.instagram.com/p/AbC123def/"
+    )
+    assert media.items[0].width is None
+    assert media.items[0].height is None
+
+
+def test_parse_endpoint_survives_string_dimensions():
+    client = TestClient(
+        create_app(make_settings(), resolver=_resolver_returning(_image_info()))
+    )
+    with client:
+        response = client.post("/api/instagram/parse", json={"url": "https://www.instagram.com/p/AbC123def/"})
+    assert response.status_code == 200, response.text
+    assert response.json()["items"][0]["width"] == 1080
+
+
+# ---------------------------------------------------------------------------
+# F10 — the magic-byte test was a substring search, and short ranges 415'd
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("fake_image", [
+    b'{"BM":true}xxxx',
+    b"RIFF\x00\x00\x00\x00AVI ",
+    b"<html><b>BM</b>",
+    b"\x00\x00PNG\x00\x00",
+])
+def test_non_media_bytes_are_no_longer_accepted_as_images(fake_image: bytes):
+    from app.services.media_proxy import _magic_ok
+
+    assert _magic_ok(fake_image, "image") is False
+
+
+@pytest.mark.parametrize("fake_video", [b"<html ftypzzzz", b"ftyp" + b"\x00" * 8])
+def test_non_media_bytes_are_no_longer_accepted_as_videos(fake_video: bytes):
+    from app.services.media_proxy import _magic_ok
+
+    assert _magic_ok(fake_video, "video") is False
+
+
+@pytest.mark.parametrize("real", [
+    (b"\xff\xd8\xff\xe0JFIF", "image"),
+    (b"\x89PNG\r\n\x1a\n\x00\x00", "image"),
+    (b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image"),
+    (b"GIF89a\x00\x00", "image"),
+    (b"\x00\x00\x00\x18ftypmp42", "video"),
+    (b"\x00\x00\x00\x18stypiso6", "video"),
+    (b"\x1a\x45\xdf\xa3\x01\x00", "video"),
+])
+def test_genuine_media_still_passes(real):
+    from app.services.media_proxy import _magic_ok
+
+    head, kind = real
+    assert _magic_ok(head, kind) is True
+
+
+def test_a_two_byte_range_window_is_served_instead_of_refused():
+    """iPhone Safari probes bytes=0-1 while scrubbing; that must not 415."""
+    async def scenario() -> None:
+        from starlette.requests import Request
+
+        from app.api.routes import get_media
+
+        app = _media_app(media_max_concurrent=4)
+        path = _media_path(app)
+        token = path.split("/media/")[1].split("/")[0]
+        scope = {"type": "http", "app": app, "method": "GET", "path": path,
+                 "headers": [(b"range", b"bytes=0-1")], "query_string": b"",
+                 "scheme": "http", "root_path": ""}
+        async with app.router.lifespan_context(app):
+            response = await get_media(token, Request(scope), dl=False, _rate=None)
+        assert response.status_code in (200, 206), response.status_code
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("value,accepted", [
+    ("bytes=0-1", True),
+    ("bytes=0-", True),
+    ("bytes=-500", True),
+    ("bytes=-", False),
+    ("bytes=0-1,3-4", False),
+    ("bytes=abc", False),
+    ("bytes=0-1\r\n", False),
+])
+def test_range_parser_only_forwards_plain_windows(value: str, accepted: bool):
+    from app.api.routes import RANGE_RE
+
+    assert bool(RANGE_RE.match(value)) is accepted
+
+
+# ---------------------------------------------------------------------------
+# F12 — a gzipped answer would have been sniffed as "not media"
+# ---------------------------------------------------------------------------
+def test_upstream_is_asked_not_to_compress():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["accept-encoding"] = request.headers.get("accept-encoding")
+        return httpx.Response(200, content=JPEG, headers={"content-type": "image/jpeg"})
+
+    app = create_app(make_settings(), resolver=_one_item_resolver(),
+                     http_transport=mock_transport(handler))
+    path = _media_path(app)
+    with TestClient(app) as client:
+        assert client.get(path).status_code == 200
+    assert seen["accept-encoding"] == "identity"

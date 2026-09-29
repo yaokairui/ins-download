@@ -62,16 +62,16 @@
 |---|--------|------|------|-----------|------|
 | F1 | **P0** | `config.py:12` | `load_dotenv` 找的是仓库根的 `.env`，真实文件在 `backend/.env`，**从来没被读过**；公网服务一直用源码里写死的 `dev-only-insecure-secret` 签 token，且 `TRUST_PROXY_HEADERS` 静默失效 | 主代理实测：`parents[2]/.env exists=False`、`secret_is_dev_default=True`、`trust_proxy_headers=False`。任何人照源码离线伪造 token，可让服务器以主人 IP 去抓任意 Meta CDN 路径，且伪造 token 永不过期 | FIXED |
 | F2 | **P0** | `rate_limit.py:65,37,40` | 取 XFF **最左**跳（攻击者可控）→ 限流可绕过；`limit<=0` 直接放行；`max_keys` 不是硬上限，攻击者可无限堆 key | 子代理实测 `parse_limit_per_min=1` 时换 XFF 连打 5 次全 200；`max_keys=100` 灌 5000 个新 key 后 `len(_hits)==5000`。另：uvicorn 默认 `proxy_headers=True` 也会用 XFF 最左跳改写 `request.client`，所以这条不受 F1 影响、一直成立 | FIXED |
-| F3 | **P0** | `routes.py:129-135` + `media_proxy.py:157-169` | 信号量只圈住"取"，`Response(content=body)` 在**槽已释放后**才发；整文件进内存且 `b"".join` 翻倍 | 8 并发 ×(120MB 分块+120MB 合并)≈**1.9GB** 峰值；慢客户端把已缓冲的 body 拖住，上限只受 300 次/分钟约束 → 无界内存 | OPEN |
+| F3 | **P0** | `routes.py:129-135` + `media_proxy.py:157-169` | 信号量只圈住"取"，`Response(content=body)` 在**槽已释放后**才发；整文件进内存且 `b"".join` 翻倍 | 8 并发 ×(120MB 分块+120MB 合并)≈**1.9GB** 峰值；慢客户端把已缓冲的 body 拖住，上限只受 300 次/分钟约束 → 无界内存 | FIXED |
 | F4 | **P0** | `routes.py:44-50` | `wait_for` 杀不掉已经钻进 parth-dl 阻塞 urllib 的线程，且解析**没有并发上限** | 打 ~40 个有效链接即可占满 AnyIO 默认工作线程，连带把 `/app/` 的静态文件读取一起卡死（网页打不开） | FIXED |
-| F5 | P1 | `main.py:43-47` + `media_proxy.py:181-186` | `media_total_timeout=300` 实际只落到 httpx 的 write/pool，**没有整请求墙钟死线**；重试还会把槽再占一轮 | 子代理实测 `httpx.Timeout(300,connect=10,read=30).as_dict()` → read=30/write=300/pool=300。CDN 每 29 秒挤 1 字节即可永久钉死一个槽 | OPEN |
+| F5 | P1 | `main.py:43-47` + `media_proxy.py:181-186` | `media_total_timeout=300` 实际只落到 httpx 的 write/pool，**没有整请求墙钟死线**；重试还会把槽再占一轮 | 子代理实测 `httpx.Timeout(300,connect=10,read=30).as_dict()` → read=30/write=300/pool=300。CDN 每 29 秒挤 1 字节即可永久钉死一个槽 | FIXED |
 | F6 | P1 | `dto.py:14` `routes.py:63` | 请求体没有大小上限，20MB 的 JSON 会先整个读进内存再判 | 子代理实测 20MB 请求体仍被完整读取解析 | FIXED |
 | F7 | P1 | `main.py:31-36` | httpx 记 INFO，把带签名的 CDN 整条 URL 写进 `server.log` | 日志里已有多条 `HTTP Request: GET https://…cdninstagram…` | FIXED |
-| F8 | P1 | `parthdl.py:142` `:82` | `normalize_info` 在 `try` 外面；`width/height/duration` 不校验类型 | 子代理喂字符串尺寸 → 漏出 `TypeError` 变 500；`width=[1,2]` 能一路走到 DTO 触发 `ResponseValidationError` | OPEN |
+| F8 | P1 | `parthdl.py:142` `:82` | `normalize_info` 在 `try` 外面；`width/height/duration` 不校验类型 | 子代理喂字符串尺寸 → 漏出 `TypeError` 变 500；`width=[1,2]` 能一路走到 DTO 触发 `ResponseValidationError` | FIXED |
 | F9 | P1 | `media_proxy.py:101,111` | `[:80]` 截断发生在拼后缀**之后**，长 id 会得到没有后缀的文件名 → 又踩回昨天那个坑 | 实测 `media_filename("A"*300,1,cdn,"image")` → 80 个 A、**无扩展名** | FIXED |
-| F10 | P1 | `media_proxy.py:151-154` `routes.py:28` | 嗅探用 `magic in head[:12]`（子串，不是前缀）；206 分片也走全量嗅探；`RANGE_RE` 放行无意义的 `bytes=-` | 实测 `_sniff_ok(b'{"BM":true}xxxx',"image","image/png") is True`；`b"<html ftypzzzz"` 冒充 mp4；`RIFF....AVI ` 冒充 webp；`Range: bytes=0-1` 打 JPEG → 415（**iPhone 拖动视频进度条正是这么干**，很可能是之前 Reels 偶发失败的真相） | OPEN |
+| F10 | P1 | `media_proxy.py:151-154` `routes.py:28` | 嗅探用 `magic in head[:12]`（子串，不是前缀）；206 分片也走全量嗅探；`RANGE_RE` 放行无意义的 `bytes=-` | 实测 `_sniff_ok(b'{"BM":true}xxxx',"image","image/png") is True`；`b"<html ftypzzzz"` 冒充 mp4；`RIFF....AVI ` 冒充 webp；`Range: bytes=0-1` 打 JPEG → 415（**iPhone 拖动视频进度条正是这么干**，很可能是之前 Reels 偶发失败的真相） | FIXED |
 | F11 | P2 | `media_proxy.py:84-95` | 上游给个坏端口（`Location: https://cdninstagram.com:abc/x`）时 `parsed.port` 抛 `ValueError` 冒成 500；`evil.test\.cdninstagram.com`、`cdninstagram.com..` 能过主机检查（不可利用，纵深不足） | 子代理实测抛 `ValueError: Port could not be cast to integer value as 'abc'` | FIXED |
-| F12 | P2 | `media_proxy.py:126-139,164` | 没带 `Accept-Encoding: identity`，而 `aiter_raw()` 拿的是**未解码**字节 → 上游若回 gzip，必被嗅探拒成 415 | 代码路径推理，待实测 | OPEN |
+| F12 | P2 | `media_proxy.py:126-139,164` | 没带 `Accept-Encoding: identity`，而 `aiter_raw()` 拿的是**未解码**字节 → 上游若回 gzip，必被嗅探拒成 415 | 代码路径推理，待实测 | FIXED |
 
 ### 复核后判定"不修"（写清理由，避免下次又有人来"修"）
 
