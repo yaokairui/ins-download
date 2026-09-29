@@ -65,6 +65,18 @@ class RateLimitedError(AppError):
     status = 429
 
 
+class ServiceBusyError(AppError):
+    code = "busy"
+    message = "同时处理的内容有点多，请过几秒再试"
+    status = 503
+
+
+class PayloadTooLargeError(AppError):
+    code = "payload_too_large"
+    message = "内容太长了，请只粘贴链接本身"
+    status = 413
+
+
 class TokenError(AppError):
     code = "invalid_media"
     message = "链接已失效，请重新解析"

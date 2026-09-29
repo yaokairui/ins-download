@@ -7,7 +7,7 @@ import os
 import httpx
 from fastapi.testclient import TestClient
 
-os.environ.setdefault("SECRET_KEY", "unit-test-secret-key-0123456789")
+os.environ.setdefault("SECRET_KEY", "unit-test-secret-key-0123456789-abcdefgh")
 
 from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
@@ -23,7 +23,7 @@ MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"moovdata" * 8
 
 def make_settings(**overrides) -> Settings:
     base = dict(
-        secret_key="unit-test-secret-key-0123456789",
+        secret_key="unit-test-secret-key-0123456789-abcdefgh",
         public_base_url="https://ins.example.test",
         parse_timeout=5,
         media_connect_timeout=2.0,
@@ -36,6 +36,8 @@ def make_settings(**overrides) -> Settings:
         media_limit_per_min=100,
         max_input_url_length=2000,
         media_max_concurrent=4,
+        parse_max_concurrent=2,
+        max_parse_body_bytes=8192,
         cors_origins=(),
         trust_proxy_headers=False,
         debug=False,

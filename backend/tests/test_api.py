@@ -368,9 +368,9 @@ def test_the_trailing_filename_cannot_steal_the_download():
 
 def test_a_token_signed_for_another_server_is_refused():
     transport = mock_transport(lambda request: httpx.Response(200, content=JPEG))
-    with make_client(transport=transport, secret_key="key-A") as client:
+    with make_client(transport=transport, secret_key="key-A-012345678901234567890123456789") as client:
         url = media_urls(client.post("/api/instagram/parse", json={"url": GOOD_URL}).json())[0]
-    with make_client(transport=transport, secret_key="key-B") as client:
+    with make_client(transport=transport, secret_key="key-B-012345678901234567890123456789") as client:
         response = client.get(url.replace("https://ins.example.test", ""))
     assert response.status_code == 400
 

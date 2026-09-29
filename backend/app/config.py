@@ -6,10 +6,18 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# The .env has always lived next to the `app` package, i.e. in backend/.
+# parents[2] pointed at the repo root instead, so the file was silently ignored
+# and a service exposed to the internet kept signing with the dev default below.
+DEFAULT_ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
+
+DEV_SECRET = "dev-only-insecure-secret"
+MIN_SECRET_LENGTH = 32
+
 
 def load_dotenv(path: Path | str | None = None) -> None:
     """Load KEY=VALUE pairs into os.environ without overriding real env vars."""
-    env_path = Path(path or Path(__file__).resolve().parents[2] / ".env")
+    env_path = Path(path or DEFAULT_ENV_PATH)
     if not env_path.is_file():
         return
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
@@ -45,6 +53,8 @@ class Settings:
     media_limit_per_min: int
     max_input_url_length: int
     media_max_concurrent: int
+    parse_max_concurrent: int
+    max_parse_body_bytes: int
     cors_origins: tuple[str, ...]
     trust_proxy_headers: bool
     debug: bool
@@ -69,7 +79,24 @@ def get_settings() -> Settings:
         media_limit_per_min=_int("RATE_LIMIT_MEDIA_PER_MIN", 300),
         max_input_url_length=_int("MAX_INPUT_URL_LENGTH", 2000),
         media_max_concurrent=_int("MEDIA_MAX_CONCURRENT", 8),
+        # parth-dl blocks on urllib, so each parse holds a worker thread even
+        # after its deadline; without a cap one caller can starve the whole app.
+        parse_max_concurrent=_int("PARSE_MAX_CONCURRENT", 2),
+        max_parse_body_bytes=_int("MAX_PARSE_BODY_BYTES", 8192),
         cors_origins=origins,
         trust_proxy_headers=os.getenv("TRUST_PROXY_HEADERS", "false").lower() == "true",
         debug=os.getenv("DEBUG", "false").lower() == "true",
     )
+
+
+def assert_secret_is_safe(settings: Settings) -> None:
+    """Refuse to start a reachable service with a key that ships in the source."""
+    if settings.debug:
+        return
+    if settings.secret_key == DEV_SECRET or len(settings.secret_key) < MIN_SECRET_LENGTH:
+        raise RuntimeError(
+            "SECRET_KEY 仍是源码里的默认值或太短（至少 "
+            f"{MIN_SECRET_LENGTH} 字符）。这个后端会通过隧道被公网访问，token 密钥一旦公开，"
+            "任何人都能伪造出永不过期的下载地址。请在 backend/.env 里设置一个随机值"
+            "（.env.example 附了生成命令）；只想本地调试可以先设 DEBUG=true 跳过这项检查。"
+        )

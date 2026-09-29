@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
-from collections import defaultdict, deque
+from collections import deque
 from typing import Callable, Literal
 
 from fastapi import Request
@@ -30,16 +30,29 @@ class BaseRateLimiter(ABC):
 
 class InMemoryRateLimiter(BaseRateLimiter):
     def __init__(self, max_keys: int = 10_000):
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        # A plain dict, not a defaultdict: implicit bucket creation would let any
+        # future ``self._hits[key]`` read slip past the cap below.
+        self._hits: dict[str, deque[float]] = {}
         self._max_keys = max_keys
 
     def allow(self, key: str, limit: int, window: int = 60) -> bool:
         if limit <= 0:
-            return True
+            # A zero or negative limit means "block". Failing open here would let
+            # one typo in .env remove the only abuse gate on a public endpoint.
+            return False
         now = time.monotonic()
-        if len(self._hits) > self._max_keys:
-            self._sweep(now, window)
-        bucket = self._hits[key]
+        bucket = self._hits.get(key)
+        if bucket is None:
+            if len(self._hits) >= self._max_keys:
+                self._sweep(now, window)
+            if len(self._hits) >= self._max_keys:
+                # Still full of live keys: someone is minting a bucket per
+                # request. Drop the least recently used so the map stays capped.
+                self._hits.pop(next(iter(self._hits)), None)
+            bucket = self._hits[key] = deque()
+        else:
+            self._hits.pop(key)
+            self._hits[key] = bucket
         while bucket and now - bucket[0] > window:
             bucket.popleft()
         if len(bucket) >= limit:
@@ -57,12 +70,22 @@ def create_rate_limiter() -> BaseRateLimiter:
 
 
 def client_ip(request: Request) -> str:
-    """Peer address, or the leftmost forwarded hop when a reverse proxy is trusted."""
+    """The visitor we should count against, or "unknown" when we cannot tell.
+
+    ``cf-connecting-ip`` is written by Cloudflare itself and replaces whatever
+    the visitor sent, so it is the only header worth believing here. The
+    leftmost ``X-Forwarded-For`` hop is plain attacker text — reading it is how
+    one caller gets unlimited parses.
+    """
+    headers = request.headers
+    connecting = headers.get("cf-connecting-ip", "").strip()
+    if connecting:
+        return connecting[:64]
     settings: Settings = request.app.state.settings
     if settings.trust_proxy_headers:
-        forwarded = request.headers.get("x-forwarded-for", "")
+        forwarded = headers.get("x-forwarded-for", "")
         if forwarded:
-            return forwarded.split(",")[0].strip()[:64]
+            return forwarded.split(",")[-1].strip()[:64]
     return request.client.host if request.client else "unknown"
 
 

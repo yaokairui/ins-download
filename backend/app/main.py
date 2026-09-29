@@ -18,8 +18,8 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api.routes import router
-from .config import Settings, get_settings
-from .errors import AppError, InvalidUrlError, MediaFetchError
+from .config import assert_secret_is_safe, Settings, get_settings
+from .errors import AppError, InvalidUrlError, MediaFetchError, PayloadTooLargeError
 from .services.rate_limit import create_rate_limiter
 from .services.resolvers.factory import RESOLVER_NAME, create_resolver
 
@@ -34,6 +34,9 @@ def configure_logging(debug: bool) -> None:
     )
     # Access logs would carry full media URLs; keep them off by default.
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+    # httpx logs one INFO line per request containing the *signed CDN URL*, which
+    # is exactly the thing this service is designed to keep out of reach.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 @asynccontextmanager
@@ -49,7 +52,6 @@ async def lifespan(app: FastAPI):
         limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
         transport=app.state.http_transport,
     )
-    app.state.media_slots = asyncio.Semaphore(settings.media_max_concurrent)
     logger.info("resolver=%s ready", RESOLVER_NAME)
     try:
         yield
@@ -64,6 +66,7 @@ def create_app(
     http_transport: httpx.BaseTransport | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
+    assert_secret_is_safe(settings)
     configure_logging(settings.debug)
 
     app = FastAPI(
@@ -79,6 +82,10 @@ def create_app(
     app.state.resolver = resolver or create_resolver()
     app.state.limiter = create_rate_limiter()
     app.state.http_transport = http_transport
+    # Built here rather than in the lifespan: a semaphore needs no event loop at
+    # construction time, and endpoints must not depend on how the app was started.
+    app.state.media_slots = asyncio.Semaphore(settings.media_max_concurrent)
+    app.state.parse_slots = asyncio.Semaphore(settings.parse_max_concurrent)
 
     if settings.cors_origins:
         app.add_middleware(
@@ -87,6 +94,20 @@ def create_app(
             allow_methods=["GET", "POST"],
             allow_headers=["Range", "Content-Type"],
         )
+
+    @app.middleware("http")
+    async def limit_body_size(request: Request, call_next):
+        # A parse body is one short URL; anything bigger is a probe or a mistake,
+        # and pydantic would otherwise buffer it whole before rejecting it.
+        declared = request.headers.get("content-length", "")
+        if (
+            request.method in ("POST", "PUT", "PATCH")
+            and declared.isdigit()
+            and int(declared) > settings.max_parse_body_bytes
+        ):
+            err = PayloadTooLargeError(detail=f"content-length={declared}")
+            return JSONResponse(status_code=err.status, content={"code": err.code, "message": err.message})
+        return await call_next(request)
 
     @app.exception_handler(AppError)
     async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:

@@ -11,7 +11,7 @@ from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings
-from ..errors import ParseTimeoutError
+from ..errors import ParseTimeoutError, ServiceBusyError
 from ..models.dto import MediaItem, ParseRequest, ParseResponse
 from ..services.media_proxy import fetch_media, media_filename, target_from_token
 from ..services.rate_limit import enforce
@@ -68,7 +68,15 @@ async def parse_link(
     settings: Settings = request.app.state.settings
     link = parse_instagram_url(payload.url, max_length=settings.max_input_url_length)
 
-    info = await resolve_with_timeout(request.app.state.resolver, link.canonical_url, settings.parse_timeout)
+    # asyncio.wait_for cannot kill a thread already blocked inside parth-dl, so
+    # the only way to stop one caller from eating every worker thread is to
+    # refuse the overflow. No await between the check and the acquire, so the
+    # check cannot go stale.
+    slots: asyncio.Semaphore = request.app.state.parse_slots
+    if slots.locked():
+        raise ServiceBusyError(detail="parse slots saturated")
+    async with slots:
+        info = await resolve_with_timeout(request.app.state.resolver, link.canonical_url, settings.parse_timeout)
     origin = base_url(request, settings)
 
     items: list[MediaItem] = []

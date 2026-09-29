@@ -40,7 +40,11 @@ CONTENT_TYPES = {
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 MAX_REDIRECTS = 3
 _IP_HOST_RE = re.compile(r"^(?:[\d.]+|[0-9A-Fa-f:]+)$")
+# Anything outside a DNS hostname (backslashes, NULs, spaces, U+200B, ...) must
+# never reach the HTTP client, even when it happens to end in an allowed suffix.
+_HOST_SAFE_RE = re.compile(r"^[a-z0-9._-]+$")
 _FILENAME_SAFE = re.compile(r"[^A-Za-z0-9._-]")
+FILENAME_MAX = 80
 
 _MAGIC = {
     "image": (
@@ -72,8 +76,10 @@ class MediaResult:
 
 
 def host_allowed(host: str) -> bool:
-    host = host.lower().rstrip(".")
-    if not host or "." not in host or _IP_HOST_RE.match(host):
+    host = host.lower()
+    if host.endswith("."):
+        host = host[:-1]  # one trailing dot is DNS noise; more than one is not
+    if not host or ".." in host or not _HOST_SAFE_RE.match(host) or _IP_HOST_RE.match(host):
         return False
     # Exact domain or a real subdomain — never "cdninstagram.com.attacker.test".
     return any(host == suffix or host.endswith(f".{suffix}") for suffix in ALLOWED_MEDIA_HOSTS)
@@ -88,7 +94,12 @@ def validate_media_source(url: str) -> str:
     parsed = urlparse(url)
     if parsed.scheme != "https":
         raise UnsafeMediaError()
-    if parsed.username or parsed.password or parsed.port:
+    try:
+        port = parsed.port
+    except ValueError:
+        # A malformed port from an upstream Location is a refusal, not a 500.
+        raise UnsafeMediaError()
+    if parsed.username or parsed.password or port:
         raise UnsafeMediaError()
     if not host_allowed(parsed.hostname or ""):
         raise UnsafeMediaError()
@@ -108,7 +119,12 @@ def media_filename(shortcode: str, index: int, source_url: str, media_type: str)
     infer the file type from the URL suffix, so a media URL ending in a bare
     token saves a file the iOS album API refuses to recognise.
     """
-    return safe_filename(f"ins_{safe_filename(shortcode or 'ins')}_{index + 1}{extension_for(source_url, media_type)}")
+    ext = extension_for(source_url, media_type)
+    # Trim the variable part *before* appending the extension. Trimming the
+    # whole name afterwards used to cut the suffix off a long shortcode, which
+    # silently reintroduces the type-inference bug the suffix exists to fix.
+    stem = safe_filename(f"ins_{shortcode or 'ins'}_{index + 1}")
+    return safe_filename(f"{stem[: FILENAME_MAX - len(ext)]}{ext}")
 
 
 def target_from_token(token: str, settings: Settings, range_header: str | None = None) -> MediaTarget:
