@@ -1,0 +1,66 @@
+page {
+  --ink: #1c1c1e;
+  --ink-2: #6b6b70;
+  --ink-3: #a1a1a6;
+  --line: rgba(60, 60, 67, 0.12);
+  --bg: #f2f2f7;
+  --card: #ffffff;
+  --accent: #0a84ff;
+  --danger: #ff3b30;
+
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  font-size: 30rpx;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+  font-size: inherit;
+  line-height: 1.4;
+  color: inherit;
+}
+
+button::after {
+  border: none;
+}
+
+button[disabled] {
+  color: var(--ink-3);
+  background: transparent;
+}
+
+.primary-btn {
+  height: 96rpx;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 24rpx;
+  background: var(--accent);
+  color: #fff;
+  font-size: 34rpx;
+  font-weight: 600;
+  letter-spacing: 1rpx;
+}
+
+.primary-btn.is-disabled {
+  background: #d1d1d6;
+  color: #fff;
+}
+
+.ghost-btn {
+  height: 72rpx;
+  padding: 0 32rpx;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999rpx;
+  background: rgba(120, 120, 128, 0.12);
+  color: var(--accent);
+  font-size: 28rpx;
+}

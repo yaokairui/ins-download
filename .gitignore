@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.env
+
+# 验收脚本产出的真实媒体文件
+backend/live-out/
+backend/.live-check/
+backend/cdn_url.txt
+backend/server.log
+*.bin
+
+# 浏览器调试工具产物
+.playwright-mcp/
+
+# 微信开发者工具本地配置与编译产物
+miniprogram/project.private.config.json
+miniprogram/.idea/
+
+.DS_Store
+Thumbs.db

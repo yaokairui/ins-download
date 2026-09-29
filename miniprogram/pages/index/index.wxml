@@ -1,0 +1,88 @@
+<view class="page">
+  <view class="header">
+    <view class="title">INS 下载</view>
+    <view class="subtitle">复制公开的 Instagram 帖子或 Reels 链接，粘贴进来存到相册</view>
+  </view>
+
+  <view class="card">
+    <input
+      class="input"
+      value="{{url}}"
+      placeholder="粘贴 Instagram 链接"
+      placeholder-class="placeholder"
+      confirm-type="go"
+      disabled="{{parsing || saving}}"
+      bindinput="onInput"
+      bindconfirm="onParse"
+    />
+
+    <view class="tools">
+      <view class="chip" bindtap="onPasteTap">粘贴链接</view>
+      <view class="chip chip-plain" wx:if="{{url}}" bindtap="onClear">清空</view>
+      <view class="hint" wx:if="{{fromClipboard && url}}">已读取剪贴板</view>
+    </view>
+
+    <button
+      class="primary-btn parse {{(!canParse || parsing) ? 'is-disabled' : ''}}"
+      loading="{{parsing}}"
+      bindtap="onParse"
+    >开始解析</button>
+  </view>
+
+  <view class="error" wx:if="{{error}}">{{error}}</view>
+
+  <view class="result" wx:if="{{result}}">
+    <view class="summary">{{summary}}</view>
+
+    <block wx:if="{{result.items.length === 1}}">
+      <image
+        wx:if="{{result.items[0].type === 'image'}}"
+        class="single"
+        src="{{result.items[0].downloadUrl}}"
+        mode="widthFix"
+        data-index="0"
+        bindtap="onPreview"
+      />
+      <video
+        wx:else
+        class="single single-video"
+        src="{{result.items[0].downloadUrl}}"
+        object-fit="contain"
+        show-center-play-btn
+      />
+    </block>
+
+    <view class="grid" wx:else>
+      <view
+        class="cell"
+        wx:for="{{result.items}}"
+        wx:key="index"
+        data-index="{{index}}"
+        bindtap="onPreview"
+      >
+        <image
+          wx:if="{{item.type === 'image'}}"
+          class="thumb"
+          src="{{item.downloadUrl}}"
+          mode="aspectFill"
+          lazy-load
+        />
+        <view wx:else class="thumb video-thumb">
+          <view class="play"></view>
+          <text class="video-tag">视频</text>
+        </view>
+        <text class="order">{{index + 1}}</text>
+      </view>
+    </view>
+  </view>
+
+  <view class="footer-space" wx:if="{{result}}"></view>
+  <view class="footer" wx:if="{{result}}">
+    <view class="done" wx:if="{{doneLabel}}">{{doneLabel}}</view>
+    <button
+      class="primary-btn {{saving ? 'is-busy' : ''}}"
+      loading="{{saving}}"
+      bindtap="onSaveAll"
+    >{{saveLabel}}</button>
+  </view>
+</view>

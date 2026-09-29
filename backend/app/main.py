@@ -1,0 +1,130 @@
+"""FastAPI application factory.
+
+Run locally:  uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+
+from .api.routes import router
+from .config import Settings, get_settings
+from .errors import AppError, InvalidUrlError, MediaFetchError
+from .services.rate_limit import create_rate_limiter
+from .services.resolvers.factory import RESOLVER_NAME, create_resolver
+
+logger = logging.getLogger("ins")
+WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+def configure_logging(debug: bool) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if debug else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    # Access logs would carry full media URLs; keep them off by default.
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings: Settings = app.state.settings
+    app.state.http = httpx.AsyncClient(
+        timeout=httpx.Timeout(
+            settings.media_total_timeout,
+            connect=settings.media_connect_timeout,
+            read=settings.media_read_timeout,
+        ),
+        follow_redirects=False,
+        limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+        transport=app.state.http_transport,
+    )
+    app.state.media_slots = asyncio.Semaphore(settings.media_max_concurrent)
+    logger.info("resolver=%s ready", RESOLVER_NAME)
+    try:
+        yield
+    finally:
+        await app.state.http.aclose()
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    resolver=None,
+    http_transport: httpx.BaseTransport | None = None,
+) -> FastAPI:
+    settings = settings or get_settings()
+    configure_logging(settings.debug)
+
+    app = FastAPI(
+        title="INS 下载后端",
+        version="0.1.0",
+        lifespan=lifespan,
+        # The API is for one mini program; do not advertise it in production.
+        docs_url="/docs" if settings.debug else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if settings.debug else None,
+    )
+    app.state.settings = settings
+    app.state.resolver = resolver or create_resolver()
+    app.state.limiter = create_rate_limiter()
+    app.state.http_transport = http_transport
+
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.cors_origins),
+            allow_methods=["GET", "POST"],
+            allow_headers=["Range", "Content-Type"],
+        )
+
+    @app.exception_handler(AppError)
+    async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+        # The client only ever sees exc.message. The upstream reason stays here,
+        # otherwise "private" and "rate limited by Instagram" look identical.
+        level = logging.WARNING if exc.status >= 500 else logging.INFO
+        logger.log(level, "%s %s -> %s (%s)", request.method, request.url.path, exc.code, exc.detail or "-")
+        return JSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        err = InvalidUrlError(detail=str(exc.errors()[:1]))
+        return JSONResponse(status_code=err.status, content={"code": err.code, "message": err.message})
+
+    @app.exception_handler(httpx.HTTPError)
+    async def httpx_handler(request: Request, exc: httpx.HTTPError) -> JSONResponse:
+        logger.warning("httpx error on %s: %s", request.url.path, exc)
+        err = MediaFetchError(detail=type(exc).__name__)
+        return JSONResponse(status_code=err.status, content={"code": err.code, "message": err.message})
+
+    @app.exception_handler(Exception)
+    async def unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
+        # Full traceback stays in the server log; the client gets one safe sentence.
+        logger.exception("unhandled error on %s", request.url.path)
+        err = AppError()
+        return JSONResponse(status_code=err.status, content={"code": err.code, "message": err.message})
+
+    app.include_router(router)
+
+    # 手机网页版：和小程序共用同一套接口，发给别人一个链接就能用。
+    if WEB_DIR.is_dir():
+        app.mount("/app", StaticFiles(directory=WEB_DIR, html=True), name="web")
+
+        @app.get("/", include_in_schema=False)
+        async def home() -> RedirectResponse:
+            return RedirectResponse(url="/app/")
+
+    return app
+
+
+app = create_app()

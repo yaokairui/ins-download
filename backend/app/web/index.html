@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f2f2f7" />
+    <title>INS 下载</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="header">
+        <h1 class="title">INS 下载</h1>
+        <p class="subtitle">复制公开的 Instagram 帖子或 Reels 链接，粘贴进来保存</p>
+      </header>
+
+      <section class="card">
+        <input
+          id="url"
+          class="input"
+          type="url"
+          inputmode="url"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          placeholder="粘贴 Instagram 链接"
+        />
+        <div class="tools">
+          <button id="paste" class="chip" type="button">粘贴链接</button>
+          <button id="clear" class="chip chip-plain" type="button" hidden>清空</button>
+          <span id="hint" class="hint"></span>
+        </div>
+        <button id="parse" class="primary" type="button" disabled>开始解析</button>
+      </section>
+
+      <p id="error" class="error" hidden></p>
+
+      <section id="result" hidden>
+        <p id="summary" class="summary"></p>
+        <div id="grid" class="grid"></div>
+        <p class="tip">iPhone：长按图片或视频，选「存储到相册 / 存储视频」；也可以点「下载」存进「文件」App。</p>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,237 @@
+"""Safe media proxy: Instagram CDN bytes re-served from our own domain.
+
+Why this exists: the mini program must never be handed an Instagram CDN URL.
+Those URLs are ~2KB long, signed, short lived, and passing them through would
+force us to allowlist Meta's domains in the WeChat console *and* turn the
+download endpoint into an open URL fetcher.
+
+So a token carries the source URL under an HMAC signature, and every fetch
+re-validates the URL (and every redirect hop) against a fixed set of CDN hosts.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+from ..config import Settings
+from ..errors import (
+    MediaFetchError,
+    MediaTooLargeError,
+    RateLimitedError,
+    TokenError,
+    UnsafeMediaError,
+    UnsupportedMediaTypeError,
+)
+from ..utils.tokens import verify_token
+from .resolvers.parthdl import extension_for
+
+# Instagram only ever serves media from these registered domains.
+ALLOWED_MEDIA_HOSTS = ("cdninstagram.com", "fbcdn.net", "instagram.com")
+
+CONTENT_TYPES = {
+    "image": {"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"},
+    "video": {"video/mp4", "video/mpeg4", "video/quicktime", "video/webm", "video/x-matroska"},
+}
+
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+MAX_REDIRECTS = 3
+_IP_HOST_RE = re.compile(r"^(?:[\d.]+|[0-9A-Fa-f:]+)$")
+_FILENAME_SAFE = re.compile(r"[^A-Za-z0-9._-]")
+
+_MAGIC = {
+    "image": (
+        b"\xff\xd8\xff",   # jpeg
+        b"\x89PNG",        # png
+        b"GIF8",           # gif
+        b"RIFF",           # webp
+        b"BM",             # bmp
+        b"II*\x00",        # tiff
+        b"MM\x00*",        # tiff be
+    ),
+    "video": (b"ftyp", b"\x1a\x45\xdf\xa3"),  # mp4/mov at offset 4, webm
+}
+
+
+@dataclass(frozen=True)
+class MediaTarget:
+    url: str
+    media_type: str
+    filename: str
+    range_header: str | None = None
+
+
+@dataclass(frozen=True)
+class MediaResult:
+    body: bytes
+    status: int
+    headers: dict[str, str]
+
+
+def host_allowed(host: str) -> bool:
+    host = host.lower().rstrip(".")
+    if not host or "." not in host or _IP_HOST_RE.match(host):
+        return False
+    # Exact domain or a real subdomain — never "cdninstagram.com.attacker.test".
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in ALLOWED_MEDIA_HOSTS)
+
+
+def validate_media_source(url: str) -> str:
+    """Return the URL unchanged when it is safe to fetch, else raise UnsafeMediaError."""
+    if not url or not isinstance(url, str) or len(url) > 4096:
+        raise UnsafeMediaError()
+    if any(char.isspace() or ord(char) < 0x20 for char in url):
+        raise UnsafeMediaError()
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise UnsafeMediaError()
+    if parsed.username or parsed.password or parsed.port:
+        raise UnsafeMediaError()
+    if not host_allowed(parsed.hostname or ""):
+        raise UnsafeMediaError()
+    return url
+
+
+def safe_filename(name: str) -> str:
+    cleaned = _FILENAME_SAFE.sub("_", name or "media")
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    return cleaned.strip(".")[:80] or "media"
+
+
+def media_filename(shortcode: str, index: int, source_url: str, media_type: str) -> str:
+    """Download name, e.g. ``ins_DSvblF_1.jpg``.
+
+    The extension is not cosmetic: WeChat's ``<image>`` and ``wx.downloadFile``
+    infer the file type from the URL suffix, so a media URL ending in a bare
+    token saves a file the iOS album API refuses to recognise.
+    """
+    return safe_filename(f"ins_{safe_filename(shortcode or 'ins')}_{index + 1}{extension_for(source_url, media_type)}")
+
+
+def target_from_token(token: str, settings: Settings, range_header: str | None = None) -> MediaTarget:
+    """Unwrap a media token. The stored URL is re-validated here, not just at issue time."""
+    payload = verify_token(token, settings.secret_key)
+    source = validate_media_source(str(payload.get("u") or ""))
+    media_type = payload.get("k") if payload.get("k") in ("image", "video") else "video"
+    index = payload.get("i")
+    index = index if isinstance(index, int) and 0 <= index < 100 else 0
+    filename = media_filename(str(payload.get("s") or "ins"), index, source, media_type)
+    return MediaTarget(url=source, media_type=media_type, filename=filename, range_header=range_header)
+
+
+def upstream_headers(range_header: str | None) -> dict[str, str]:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+        ),
+        # Ask for JPEG/MP4 explicitly: WeChat's album savers are happiest with
+        # those, and Instagram will happily serve WebP if we let it.
+        "Accept": "image/jpeg,image/png;q=0.9,video/mp4;q=0.9,*/*;q=0.5",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.instagram.com/",
+    }
+    if range_header:
+        headers["Range"] = range_header
+    return headers
+
+
+def _status_to_error(status: int) -> Exception:
+    if status in (401, 403, 404, 410):
+        # The signed CDN URL expired between parse and save.
+        return TokenError(detail=f"upstream {status}")
+    if status == 429:
+        return RateLimitedError(detail=f"upstream {status}")
+    return MediaFetchError(detail=f"upstream {status}")
+
+
+def _sniff_ok(head: bytes, media_type: str, content_type: str) -> bool:
+    if content_type.split(";")[0].strip().lower() not in CONTENT_TYPES[media_type]:
+        return False
+    return any(magic in head[:12] or head.startswith(magic) for magic in _MAGIC[media_type])
+
+
+async def read_response(response: httpx.Response, max_bytes: int) -> bytes:
+    """Drain a streamed response into memory, refusing to exceed the size cap."""
+    declared = response.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > max_bytes:
+        raise MediaTooLargeError(detail=f"declared {declared} bytes")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_raw():
+        total += len(chunk)
+        if total > max_bytes:
+            raise MediaTooLargeError(detail=f"streamed {total} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def fetch_media(target: MediaTarget, settings: Settings, client: httpx.AsyncClient) -> MediaResult:
+    """Fetch one media object, retrying once when the connection itself fails.
+
+    Instagram hands out signed URLs pointing at whichever CDN edge it likes, and
+    a single edge can be unreachable from a given network while its neighbours
+    work fine. One retry covers the transient case; a persistently unreachable
+    edge still surfaces as a clean 502.
+    """
+    last_error: httpx.TransportError | None = None
+    for _ in range(2):
+        try:
+            return await _fetch_once(target, settings, client)
+        except httpx.TransportError as exc:
+            last_error = exc
+    raise MediaFetchError(detail=f"transport error: {type(last_error).__name__}: {last_error}")
+
+
+async def _fetch_once(target: MediaTarget, settings: Settings, client: httpx.AsyncClient) -> MediaResult:
+    """Fetch one media object, following at most MAX_REDIRECTS validated hops."""
+    url = validate_media_source(target.url)
+    headers = upstream_headers(target.range_header)
+
+    for _ in range(MAX_REDIRECTS + 1):
+        request = client.build_request("GET", url, headers=headers)
+        response = await client.send(request, stream=True)
+        if response.status_code not in REDIRECT_STATUSES:
+            break
+        location = response.headers.get("location")
+        await response.aclose()
+        if not location:
+            raise MediaFetchError(detail="redirect without location")
+        # Each hop comes from the upstream server, so each hop is re-validated.
+        url = validate_media_source(urljoin(url, location))
+    else:
+        raise UnsafeMediaError(detail="too many redirects")
+
+    try:
+        if response.status_code >= 400:
+            raise _status_to_error(response.status_code)
+        body = await read_response(response, settings.max_media_bytes)
+        status = response.status_code
+        content_type = response.headers.get("content-type", "")
+        content_range = response.headers.get("content-range", "")
+    finally:
+        await response.aclose()
+
+    if not body:
+        raise MediaFetchError(detail="empty body")
+    if status == 206 and not target.range_header:
+        raise MediaFetchError(detail="unexpected partial response")
+    if not _sniff_ok(body[:64], target.media_type, content_type):
+        raise UnsupportedMediaTypeError(detail=f"content-type={content_type!r}")
+    if status != 206:
+        content_range = ""
+
+    out_headers = {
+        "Content-Type": content_type.split(";")[0].strip()
+        or ("image/jpeg" if target.media_type == "image" else "video/mp4"),
+        "Content-Length": str(len(body)),
+        "Content-Disposition": f'inline; filename="{target.filename}"',
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=300",
+    }
+    if status == 206 and content_range:
+        out_headers["Content-Range"] = content_range
+    return MediaResult(body=body, status=status, headers=out_headers)

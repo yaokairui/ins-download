@@ -1,0 +1,135 @@
+"""HTTP surface: parse a link, then stream the media back through our domain."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import Response
+from starlette.concurrency import run_in_threadpool
+
+from ..config import Settings
+from ..errors import ParseTimeoutError
+from ..models.dto import MediaItem, ParseRequest, ParseResponse
+from ..services.media_proxy import fetch_media, media_filename, target_from_token
+from ..services.rate_limit import enforce
+from ..services.resolvers.base import ResolvedMedia
+from ..services.resolvers.factory import RESOLVER_NAME
+from ..utils.tokens import issue_token
+from ..utils.urls import parse_instagram_url
+
+logger = logging.getLogger("ins.api")
+router = APIRouter()
+
+# Only a plain "bytes=0-1023" style request is forwarded upstream; anything
+# fancier is dropped so the CDN sees a simple GET.
+RANGE_RE = re.compile(r"^bytes=\d*-\d*$")
+
+
+def base_url(request: Request, settings: Settings) -> str:
+    if settings.public_base_url:
+        return settings.public_base_url
+    scheme = request.url.scheme
+    if settings.trust_proxy_headers:
+        # Cloudflare/Nginx terminate TLS and forward plain http to us, so the
+        # scheme uvicorn sees would otherwise leak http:// into the answers.
+        forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if forwarded in ("http", "https"):
+            scheme = forwarded
+    return f"{scheme}://{request.url.netloc}"
+
+
+async def resolve_with_timeout(resolver, url: str, timeout: int) -> ResolvedMedia:
+    """parth-dl blocks on urllib, so it runs in a worker thread with a hard deadline."""
+    try:
+        return await asyncio.wait_for(run_in_threadpool(resolver.resolve, url), timeout)
+    except asyncio.TimeoutError as exc:
+        logger.warning("parse timeout url_kind=%s", resolver.name)
+        raise ParseTimeoutError() from exc
+
+
+@router.get("/healthz", tags=["ops"])
+async def healthz(request: Request) -> dict:
+    return {"ok": True, "resolver": request.app.state.resolver.name}
+
+
+@router.post(
+    "/api/instagram/parse",
+    response_model=ParseResponse,
+    responses={400: {"model": dict}, 429: {"model": dict}},
+)
+async def parse_link(
+    payload: ParseRequest,
+    request: Request,
+    _rate: None = Depends(enforce("parse")),
+) -> ParseResponse:
+    settings: Settings = request.app.state.settings
+    link = parse_instagram_url(payload.url, max_length=settings.max_input_url_length)
+
+    info = await resolve_with_timeout(request.app.state.resolver, link.canonical_url, settings.parse_timeout)
+    origin = base_url(request, settings)
+
+    items: list[MediaItem] = []
+    for idx, item in enumerate(info.items):
+        token = issue_token(
+            {"u": item.source_url, "k": item.type, "s": info.shortcode, "i": idx},
+            settings.secret_key,
+            settings.token_ttl,
+        )
+        filename = media_filename(info.shortcode, idx, item.source_url, item.type)
+        items.append(
+            MediaItem(
+                type=item.type,
+                url=f"{origin}/media/{token}/{filename}",
+                index=idx,
+                width=item.width,
+                height=item.height,
+                duration=item.duration,
+            )
+        )
+
+    logger.info(
+        "parse ok resolver=%s shortcode=%s type=%s items=%s",
+        RESOLVER_NAME, info.shortcode, info.type, len(items),
+    )
+    return ParseResponse(
+        type=info.type,
+        shortcode=info.shortcode,
+        uploader=info.uploader,
+        title=info.title,
+        duration=info.duration,
+        items=items,
+    )
+
+
+@router.get("/media/{token}/{name}", responses={200: {"content": {"application/octet-stream": {}}}})
+async def get_media(
+    token: str,
+    request: Request,
+    dl: bool = False,
+    _rate: None = Depends(enforce("media")),
+) -> Response:
+    """Serve one media object.
+
+    The trailing ``{name}`` (e.g. ``ins_AB12_1.jpg``) exists only so WeChat can
+    tell an image from a video by URL suffix. Everything authoritative — source
+    URL, kind, and the download filename — comes from the signed token, so the
+    caller cannot steer this endpoint by editing it.
+
+    ``?dl=1`` switches the response to attachment so a mobile browser offers to
+    save the file instead of displaying it.
+    """
+    settings: Settings = request.app.state.settings
+    raw_range = request.headers.get("range")
+    range_header = raw_range if raw_range and RANGE_RE.match(raw_range) else None
+    target = target_from_token(token, settings, range_header)
+
+    async with request.app.state.media_slots:
+        result = await fetch_media(target, settings, request.app.state.http)
+
+    headers = result.headers
+    if dl:
+        headers = {**headers, "Content-Disposition": headers["Content-Disposition"].replace("inline;", "attachment;", 1)}
+    return Response(content=result.body, status_code=result.status, headers=headers)
