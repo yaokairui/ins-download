@@ -3,6 +3,8 @@ fastapi==0.141.1
 uvicorn[standard]==0.53.0
 httpx==0.28.1
 pydantic==2.13.5
+# 网页版 ?lite=1 的图片重编码（隧道只有 ~20KB/s，原图太大传不动）
+Pillow==12.0.0
 
 # tests only
 pytest==9.1.1

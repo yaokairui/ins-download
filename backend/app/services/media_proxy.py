@@ -28,6 +28,7 @@ from ..errors import (
     UnsupportedMediaTypeError,
 )
 from ..utils.tokens import verify_token
+from .image_lite import content_type_of, shrink_image
 from .resolvers.parthdl import extension_for
 
 # Instagram only ever serves media from these registered domains.
@@ -71,6 +72,7 @@ class MediaTarget:
     media_type: str
     filename: str
     range_header: str | None = None
+    lite: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,7 +153,9 @@ def media_filename(shortcode: str, index: int, source_url: str, media_type: str)
     return safe_filename(f"{stem[: FILENAME_MAX - len(ext)]}{ext}")
 
 
-def target_from_token(token: str, settings: Settings, range_header: str | None = None) -> MediaTarget:
+def target_from_token(
+    token: str, settings: Settings, range_header: str | None = None, lite: bool = False
+) -> MediaTarget:
     """Unwrap a media token. The stored URL is re-validated here, not just at issue time."""
     payload = verify_token(token, settings.secret_key)
     source = validate_media_source(str(payload.get("u") or ""))
@@ -159,7 +163,13 @@ def target_from_token(token: str, settings: Settings, range_header: str | None =
     index = payload.get("i")
     index = index if isinstance(index, int) and 0 <= index < 100 else 0
     filename = media_filename(str(payload.get("s") or "ins"), index, source, media_type)
-    return MediaTarget(url=source, media_type=media_type, filename=filename, range_header=range_header)
+    return MediaTarget(
+        url=source,
+        media_type=media_type,
+        filename=filename,
+        range_header=range_header,
+        lite=lite and settings.image_lite_enabled,
+    )
 
 
 def upstream_headers(range_header: str | None) -> dict[str, str]:
@@ -290,11 +300,33 @@ async def _fetch_once(target: MediaTarget, settings: Settings, client: httpx.Asy
     if status != 206:
         content_range = ""
 
+    body_type = content_type.split(";")[0].strip() or (
+        "image/jpeg" if target.media_type == "image" else "video/mp4"
+    )
+    filename = target.filename
+
+    if target.lite and target.media_type == "image" and status != 206:
+        shrunk = shrink_image(
+            b"".join(chunks),
+            max_edge=settings.image_lite_max_edge,
+            quality=settings.image_lite_quality,
+            source_len=total,
+        )
+        new_type = content_type_of(shrunk)
+        if len(shrunk) < total and new_type:
+            chunks = [shrunk]
+            total = len(shrunk)
+            body_type = new_type
+            # The suffix is how WeChat and the Files app pick a handler, so it
+            # has to describe the bytes we are actually sending.
+            filename = re.sub(r"\.(jpe?g|png|webp|gif|bmp|tiff)$",
+                              ".jpg" if new_type == "image/jpeg" else ".png",
+                              filename, flags=re.IGNORECASE)
+
     out_headers = {
-        "Content-Type": content_type.split(";")[0].strip()
-        or ("image/jpeg" if target.media_type == "image" else "video/mp4"),
+        "Content-Type": body_type,
         "Content-Length": str(total),
-        "Content-Disposition": f'inline; filename="{target.filename}"',
+        "Content-Disposition": f'inline; filename="{filename}"',
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=300",
     }

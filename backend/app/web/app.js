@@ -91,9 +91,13 @@ function renderItem(item, index, total) {
   box.className = 'item'
 
   const url = toSameOriginUrl(item.url)
-  const media = document.createElement(item.type === 'video' ? 'video' : 'img')
-  media.src = url
-  if (item.type === 'video') {
+  const isVideo = item.type === 'video'
+  // 隧道只有 ~20KB/s，原图动辄 1.8MB：网页版统一走省流量档（长边 1080）。
+  // 要看原图就在家里用小程序走局域网，那条路快 15~50 倍且不压质量。
+  const shown = isVideo ? url : `${url}?lite=1`
+  const media = document.createElement(isVideo ? 'video' : 'img')
+  media.src = shown
+  if (isVideo) {
     media.controls = true
     media.playsInline = true
     media.setAttribute('webkit-playsinline', 'true')
@@ -117,7 +121,7 @@ function renderItem(item, index, total) {
 
   const download = document.createElement('a')
   download.className = 'download'
-  download.href = `${url}?dl=1`
+  download.href = `${shown}${shown.includes('?') ? '&' : '?'}dl=1`
   download.download = url.split('/').pop() || 'media'
   download.textContent = '下载'
 

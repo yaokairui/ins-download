@@ -118,6 +118,7 @@ async def get_media(
     token: str,
     request: Request,
     dl: bool = False,
+    lite: bool = False,
     _rate: None = Depends(enforce("media")),
 ) -> StreamingResponse:
     """Serve one media object.
@@ -128,12 +129,14 @@ async def get_media(
     caller cannot steer this endpoint by editing it.
 
     ``?dl=1`` switches the response to attachment so a mobile browser offers to
-    save the file instead of displaying it.
+    save the file instead of displaying it. ``?lite=1`` re-encodes images to a
+    smaller rendition — the phone web page uses it because the free tunnel only
+    manages ~20 KB/s and originals take minutes.
     """
     settings: Settings = request.app.state.settings
     raw_range = request.headers.get("range")
     range_header = raw_range if raw_range and RANGE_RE.match(raw_range) else None
-    target = target_from_token(token, settings, range_header)
+    target = target_from_token(token, settings, range_header, lite=lite)
 
     slot: asyncio.Semaphore = request.app.state.media_slots
     await slot.acquire()
