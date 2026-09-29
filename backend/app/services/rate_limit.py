@@ -20,6 +20,8 @@ from ..config import Settings
 
 Bucket = Literal["parse", "media"]
 _LIMITS: dict[str, str] = {"parse": "parse_limit_per_min", "media": "media_limit_per_min"}
+# Addresses that can only mean "a local proxy forwarded this to us".
+TRUSTED_PROXY_PEERS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 class BaseRateLimiter(ABC):
@@ -70,23 +72,31 @@ def create_rate_limiter() -> BaseRateLimiter:
 
 
 def client_ip(request: Request) -> str:
-    """The visitor we should count against, or "unknown" when we cannot tell.
+    """Who to count against.
 
-    ``cf-connecting-ip`` is written by Cloudflare itself and replaces whatever
-    the visitor sent, so it is the only header worth believing here. The
-    leftmost ``X-Forwarded-For`` hop is plain attacker text — reading it is how
-    one caller gets unlimited parses.
+    The rule is about *where the connection came from*, not about which header
+    looks nicest:
+
+    * A direct connection (a phone on the LAN) already knows the real peer, so
+      every forwarding header the caller added is noise and gets ignored.
+    * Only our own tunnel can reach us on loopback, and there ``cf-connecting-ip``
+      is the address Cloudflare wrote itself — the visitor cannot forge it, and it
+      is not present at all on a request that never passed through Cloudflare.
+    * Loopback without that header gets one shared bucket. ``X-Forwarded-For`` is
+      deliberately not consulted: its leftmost hop is attacker text, and the only
+      proxy this personal tool has ever sat behind is the one that sets
+      ``cf-connecting-ip``. ``TRUST_PROXY_HEADERS`` exists to recover the https
+      scheme, and stops short of deciding who a caller is.
+
+    Start uvicorn with ``--no-proxy-headers``: by default it rewrites the socket
+    peer from that leftmost hop, which would make the first branch believe
+    anything a caller sent.
     """
-    headers = request.headers
-    connecting = headers.get("cf-connecting-ip", "").strip()
-    if connecting:
-        return connecting[:64]
-    settings: Settings = request.app.state.settings
-    if settings.trust_proxy_headers:
-        forwarded = headers.get("x-forwarded-for", "")
-        if forwarded:
-            return forwarded.split(",")[-1].strip()[:64]
-    return request.client.host if request.client else "unknown"
+    peer = request.client.host if request.client else "unknown"
+    if peer not in TRUSTED_PROXY_PEERS:
+        return peer
+    connecting = request.headers.get("cf-connecting-ip", "").strip()
+    return connecting[:64] if connecting else "local-proxy"
 
 
 def enforce(bucket: Bucket) -> Callable:

@@ -78,12 +78,14 @@ def test_short_secrets_are_refused():
 # ---------------------------------------------------------------------------
 # F2 — rate limiter: spoofable key, fail-open on 0, unbounded key count
 # ---------------------------------------------------------------------------
-def _make_limited_client(**overrides) -> TestClient:
+def _make_limited_client(peer: str = "192.168.0.9", **overrides) -> TestClient:
     settings = make_settings(rate_limit_enabled=True, parse_limit_per_min=1, **overrides)
-    return TestClient(create_app(settings, resolver=_one_item_resolver()))
+    return TestClient(create_app(settings, resolver=_one_item_resolver()), client=(peer, 50000))
 
 
-def test_spoofed_leftmost_xff_cannot_bypass_the_limit():
+def test_forwarded_headers_from_a_direct_connection_are_ignored():
+    # A phone on the LAN needs no X-Forwarded-For; whatever it sends must not be
+    # able to buy itself a fresh identity per request.
     client = _make_limited_client(trust_proxy_headers=True)
     codes = [
         client.post(
@@ -96,8 +98,8 @@ def test_spoofed_leftmost_xff_cannot_bypass_the_limit():
     assert codes == [200, 429]
 
 
-def test_cloudflare_connecting_ip_is_preferred_even_without_the_trust_flag():
-    client = _make_limited_client(trust_proxy_headers=False)
+def test_cloudflare_connecting_ip_is_preferred_when_the_request_arrives_via_the_tunnel():
+    client = _make_limited_client(peer="127.0.0.1", trust_proxy_headers=False)
     url = "https://www.instagram.com/p/AbC123def/"
     same = [
         client.post("/api/instagram/parse", json={"url": url},
@@ -108,6 +110,32 @@ def test_cloudflare_connecting_ip_is_preferred_even_without_the_trust_flag():
     other = client.post("/api/instagram/parse", json={"url": url},
                         headers={"cf-connecting-ip": "198.51.100.4"}).status_code
     assert other == 200
+
+
+def test_x_forwarded_for_never_buys_a_new_identity():
+    # The leftmost hop is attacker text and the rightmost one is only as good as
+    # the proxy that wrote it. This service has exactly one proxy in front of it
+    # and that proxy writes cf-connecting-ip, so XFF is not consulted at all.
+    for trust in (True, False):
+        client = _make_limited_client(peer="127.0.0.1", trust_proxy_headers=trust)
+        url = "https://www.instagram.com/p/AbC123def/"
+        codes = [
+            client.post("/api/instagram/parse", json={"url": url},
+                        headers={"x-forwarded-for": f"1.2.3.{i}, 8.8.8.{i}"}).status_code
+            for i in range(2)
+        ]
+        assert codes == [200, 429], f"trust_proxy_headers={trust} must not change the answer"
+
+
+def test_loopback_with_no_trustworthy_identity_shares_one_bucket():
+    client = _make_limited_client(peer="127.0.0.1", trust_proxy_headers=False)
+    url = "https://www.instagram.com/p/AbC123def/"
+    codes = [
+        client.post("/api/instagram/parse", json={"url": url},
+                    headers={"x-forwarded-for": f"7.7.{i}.1"}).status_code
+        for i in range(2)
+    ]
+    assert codes == [200, 429]
 
 
 def test_a_zero_limit_blocks_instead_of_failing_open():
