@@ -78,7 +78,11 @@ def get_settings() -> Settings:
         parse_limit_per_min=_int("RATE_LIMIT_PARSE_PER_MIN", 20),
         media_limit_per_min=_int("RATE_LIMIT_MEDIA_PER_MIN", 300),
         max_input_url_length=_int("MAX_INPUT_URL_LENGTH", 2000),
-        media_max_concurrent=_int("MEDIA_MAX_CONCURRENT", 8),
+        # Each slot holds one whole file in memory until it has been sent, so
+        # this number times MAX_MEDIA_BYTES is the worst-case memory: 4 x 120MB
+        # is already ~480MB, which is more than two people downloading at once
+        # needs and small enough that a stranger cannot OOM the machine.
+        media_max_concurrent=_int("MEDIA_MAX_CONCURRENT", 4),
         # parth-dl blocks on urllib, so each parse holds a worker thread even
         # after its deadline; without a cap one caller can starve the whole app.
         parse_max_concurrent=_int("PARSE_MAX_CONCURRENT", 2),

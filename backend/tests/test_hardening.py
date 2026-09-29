@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -16,12 +17,20 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import config
+from app.config import get_settings
 from app.errors import UnsafeMediaError
 from app.main import create_app
 from app.services.media_proxy import media_filename, validate_media_source
 from app.services.rate_limit import InMemoryRateLimiter
 from app.services.resolvers.base import InstagramResolver, ResolvedMedia
-from tests.conftest import CDN_IMAGE, StubResolver, make_settings, resolved_media
+from tests.conftest import (
+    CDN_IMAGE,
+    JPEG,
+    StubResolver,
+    make_settings,
+    mock_transport,
+    resolved_media,
+)
 
 
 def _one_item_resolver() -> StubResolver:
@@ -197,3 +206,170 @@ def test_hostile_or_malformed_media_urls_are_refused(bad: str):
 
 def test_ordinary_cdn_url_is_still_accepted():
     assert validate_media_source(CDN_IMAGE) == CDN_IMAGE
+
+
+# ---------------------------------------------------------------------------
+# F3 — buffered media outlived the concurrency slot, so memory was unbounded
+# ---------------------------------------------------------------------------
+def _media_app(**overrides):
+    transport = mock_transport(lambda request: httpx.Response(
+        200, content=JPEG * 40, headers={"content-type": "image/jpeg"}
+    ))
+    return create_app(make_settings(**overrides), resolver=_one_item_resolver(), http_transport=transport)
+
+
+def _media_path(app) -> str:
+    client = TestClient(app)
+    with client:
+        payload = client.post("/api/instagram/parse",
+                              json={"url": "https://www.instagram.com/p/AbC123def/"}).json()
+    url = payload["items"][0]["url"]
+    return url[url.find("/media/"):]
+
+
+def test_slot_is_held_until_the_last_byte_is_sent():
+    """A slow client must not hand the next download the slot mid-send.
+
+    httpx's ASGITransport buffers the whole body before returning, so it cannot
+    observe the response while it is still streaming; the route is called
+    directly and its body iterator is drained by hand instead.
+    """
+    async def scenario() -> None:
+        from starlette.requests import Request
+
+        from app.api.routes import get_media
+
+        app = _media_app(media_max_concurrent=1)
+        path = _media_path(app)
+        token = path.split("/media/")[1].split("/")[0]
+        slots = app.state.media_slots
+        scope = {"type": "http", "app": app, "method": "GET", "path": path,
+                 "headers": [], "query_string": b"", "scheme": "http", "root_path": ""}
+        request = Request(scope)
+
+        async with app.router.lifespan_context(app):
+            assert slots._value == 1
+            response = await get_media(token, request, dl=False, _rate=None)
+            assert slots._value == 0, "fetching took the slot"
+            sent = 0
+            async for chunk in response.body_iterator:
+                sent += len(chunk)
+                assert slots._value == 0, "slot must stay held while bytes are still going out"
+            assert sent > 0
+            assert slots._value == 1, "the slot must come back once the body is done"
+
+    asyncio.run(scenario())
+
+
+def test_slot_is_released_when_the_fetch_fails():
+    async def scenario() -> None:
+        from starlette.requests import Request
+
+        from app.api.routes import get_media
+
+        def boom(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("no route to cdn", request=request)
+
+        app = create_app(
+            make_settings(media_max_concurrent=1),
+            resolver=_one_item_resolver(),
+            http_transport=mock_transport(boom),
+        )
+        path = _media_path(app)
+        token = path.split("/media/")[1].split("/")[0]
+        scope = {"type": "http", "app": app, "method": "GET", "path": path,
+                 "headers": [], "query_string": b"", "scheme": "http", "root_path": ""}
+        async with app.router.lifespan_context(app):
+            with pytest.raises(Exception) as excinfo:
+                await get_media(token, Request(scope), dl=False, _rate=None)
+            assert excinfo.value.__class__.__name__ == "MediaFetchError"
+            assert app.state.media_slots._value == 1, "a failed fetch must give the slot back"
+
+    asyncio.run(scenario())
+
+
+def test_media_body_is_not_copied_again_after_buffering():
+    from app.services.media_proxy import MediaResult, read_response
+
+    async def scenario() -> None:
+        response = httpx.Response(
+            200, headers={"content-type": "image/jpeg"}, stream=httpx.ByteStream(JPEG * 10)
+        )
+        chunks = await read_response(response, 1024 * 1024)
+        assert isinstance(chunks, list) and chunks, "stream straight through, no second copy"
+        assert b"".join(chunks) == JPEG * 10
+        result = MediaResult(chunks=chunks, status=200, headers={})
+        assert result.body == JPEG * 10
+
+    asyncio.run(scenario())
+
+
+def test_default_media_caps_keep_worst_case_memory_sane():
+    settings = make_settings(media_max_concurrent=4, max_media_bytes=64 * 1024 * 1024)
+    assert settings.media_max_concurrent * settings.max_media_bytes <= 512 * 1024 * 1024
+    real = get_settings()
+    assert real.media_max_concurrent * real.max_media_bytes <= 512 * 1024 * 1024, (
+        "每个槽都对应一份整文件缓冲，两个默认值一起调大就会把内存吃掉"
+    )
+
+
+# ---------------------------------------------------------------------------
+# F5 — media_total_timeout never bounded a request, and stalls were retried
+# ---------------------------------------------------------------------------
+class _StallingStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: int, delay: float) -> None:
+        self.chunks, self.delay = chunks, delay
+        self.served = 0
+
+    async def __aiter__(self):
+        for _ in range(self.chunks):
+            await asyncio.sleep(self.delay)
+            self.served += 1
+            yield JPEG
+
+
+def test_a_stalling_upstream_hits_a_wall_clock_deadline():
+    async def scenario() -> None:
+        stream = _StallingStream(chunks=200, delay=0.05)  # 10s of dribbles
+        transport = httpx.MockTransport(lambda request: httpx.Response(
+            200, headers={"content-type": "image/jpeg"}, stream=stream
+        ))
+        settings = make_settings(
+            media_read_timeout=5, media_connect_timeout=5, media_total_timeout=1
+        )
+        app = create_app(settings, resolver=_one_item_resolver(), http_transport=transport)
+        path = _media_path(app)
+        started = time.monotonic()
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+                timeout=30.0,
+            ) as client:
+                response = await client.get(path)
+        elapsed = time.monotonic() - started
+        assert response.status_code == 502, response.status_code
+        assert elapsed < 4, f"total deadline was not honoured ({elapsed:.1f}s)"
+        assert app.state.media_slots._value == settings.media_max_concurrent
+
+    asyncio.run(scenario())
+
+
+def test_a_timeout_is_not_retried():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        raise httpx.ReadTimeout("stalled", request=request)
+
+    async def scenario() -> None:
+        transport = httpx.MockTransport(handler)
+        app = create_app(make_settings(), resolver=_one_item_resolver(), http_transport=transport)
+        path = _media_path(app)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                assert (await client.get(path)).status_code == 502
+
+    asyncio.run(scenario())
+    assert len(calls) == 1, "a stalled read must not double the time a slot is held"

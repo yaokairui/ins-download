@@ -11,6 +11,7 @@ re-validates the URL (and every redirect hop) against a fixed set of CDN hosts.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
@@ -70,9 +71,28 @@ class MediaTarget:
 
 @dataclass(frozen=True)
 class MediaResult:
-    body: bytes
+    """Fetched media, kept as the chunks it arrived in.
+
+    Deliberately not one ``bytes``: joining doubles peak memory for every
+    in-flight download, and the response only ever needs to forward them.
+    """
+
+    chunks: list[bytes]
     status: int
     headers: dict[str, str]
+
+    @property
+    def body(self) -> bytes:
+        return b"".join(self.chunks)
+
+
+def head_of(chunks: list[bytes], size: int = 64) -> bytes:
+    out = bytearray()
+    for chunk in chunks:
+        out.extend(chunk)
+        if len(out) >= size:
+            break
+    return bytes(out[:size])
 
 
 def host_allowed(host: str) -> bool:
@@ -170,8 +190,8 @@ def _sniff_ok(head: bytes, media_type: str, content_type: str) -> bool:
     return any(magic in head[:12] or head.startswith(magic) for magic in _MAGIC[media_type])
 
 
-async def read_response(response: httpx.Response, max_bytes: int) -> bytes:
-    """Drain a streamed response into memory, refusing to exceed the size cap."""
+async def read_response(response: httpx.Response, max_bytes: int) -> list[bytes]:
+    """Drain a streamed response into chunks, refusing to exceed the size cap."""
     declared = response.headers.get("content-length", "")
     if declared.isdigit() and int(declared) > max_bytes:
         raise MediaTooLargeError(detail=f"declared {declared} bytes")
@@ -181,8 +201,9 @@ async def read_response(response: httpx.Response, max_bytes: int) -> bytes:
         total += len(chunk)
         if total > max_bytes:
             raise MediaTooLargeError(detail=f"streamed {total} bytes")
-        chunks.append(chunk)
-    return b"".join(chunks)
+        if chunk:
+            chunks.append(chunk)
+    return chunks
 
 
 async def fetch_media(target: MediaTarget, settings: Settings, client: httpx.AsyncClient) -> MediaResult:
@@ -192,13 +213,26 @@ async def fetch_media(target: MediaTarget, settings: Settings, client: httpx.Asy
     a single edge can be unreachable from a given network while its neighbours
     work fine. One retry covers the transient case; a persistently unreachable
     edge still surfaces as a clean 502.
+
+    The whole attempt is bounded by a real wall clock: httpx's own total timeout
+    only applies to writing and connection pooling, so an edge that dribbles one
+    byte every 29 seconds would otherwise pin a slot forever.
     """
-    last_error: httpx.TransportError | None = None
-    for _ in range(2):
-        try:
-            return await _fetch_once(target, settings, client)
-        except httpx.TransportError as exc:
-            last_error = exc
+    last_error: Exception | None = None
+    try:
+        async with asyncio.timeout(settings.media_total_timeout):
+            for _ in range(2):
+                try:
+                    return await _fetch_once(target, settings, client)
+                except httpx.TimeoutException as exc:
+                    # A stall does not fix itself on the second attempt, and
+                    # retrying doubles the time a download slot is held.
+                    last_error = exc
+                    break
+                except httpx.TransportError as exc:
+                    last_error = exc
+    except TimeoutError as exc:
+        raise MediaFetchError(detail=f"total timeout {settings.media_total_timeout}s") from exc
     raise MediaFetchError(detail=f"transport error: {type(last_error).__name__}: {last_error}")
 
 
@@ -224,18 +258,19 @@ async def _fetch_once(target: MediaTarget, settings: Settings, client: httpx.Asy
     try:
         if response.status_code >= 400:
             raise _status_to_error(response.status_code)
-        body = await read_response(response, settings.max_media_bytes)
+        chunks = await read_response(response, settings.max_media_bytes)
         status = response.status_code
         content_type = response.headers.get("content-type", "")
         content_range = response.headers.get("content-range", "")
     finally:
         await response.aclose()
 
-    if not body:
+    total = sum(len(chunk) for chunk in chunks)
+    if not total:
         raise MediaFetchError(detail="empty body")
     if status == 206 and not target.range_header:
         raise MediaFetchError(detail="unexpected partial response")
-    if not _sniff_ok(body[:64], target.media_type, content_type):
+    if not _sniff_ok(head_of(chunks), target.media_type, content_type):
         raise UnsupportedMediaTypeError(detail=f"content-type={content_type!r}")
     if status != 206:
         content_range = ""
@@ -243,11 +278,11 @@ async def _fetch_once(target: MediaTarget, settings: Settings, client: httpx.Asy
     out_headers = {
         "Content-Type": content_type.split(";")[0].strip()
         or ("image/jpeg" if target.media_type == "image" else "video/mp4"),
-        "Content-Length": str(len(body)),
+        "Content-Length": str(total),
         "Content-Disposition": f'inline; filename="{target.filename}"',
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=300",
     }
     if status == 206 and content_range:
         out_headers["Content-Range"] = content_range
-    return MediaResult(body=body, status=status, headers=out_headers)
+    return MediaResult(chunks=chunks, status=status, headers=out_headers)

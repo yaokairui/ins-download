@@ -7,7 +7,7 @@ import logging
 import re
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import Response
+from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings
@@ -118,7 +118,7 @@ async def get_media(
     request: Request,
     dl: bool = False,
     _rate: None = Depends(enforce("media")),
-) -> Response:
+) -> StreamingResponse:
     """Serve one media object.
 
     The trailing ``{name}`` (e.g. ``ins_AB12_1.jpg``) exists only so WeChat can
@@ -134,10 +134,26 @@ async def get_media(
     range_header = raw_range if raw_range and RANGE_RE.match(raw_range) else None
     target = target_from_token(token, settings, range_header)
 
-    async with request.app.state.media_slots:
+    slot: asyncio.Semaphore = request.app.state.media_slots
+    await slot.acquire()
+    try:
         result = await fetch_media(target, settings, request.app.state.http)
+    except BaseException:
+        slot.release()
+        raise
 
     headers = result.headers
     if dl:
         headers = {**headers, "Content-Disposition": headers["Content-Disposition"].replace("inline;", "attachment;", 1)}
-    return Response(content=result.body, status_code=result.status, headers=headers)
+
+    async def send_body():
+        try:
+            for chunk in result.chunks:
+                yield chunk
+        finally:
+            # The whole file is already buffered, so the slot has to stay held
+            # until the last byte leaves: releasing it right after the fetch let
+            # N slow clients buffer N files at once, i.e. unbounded memory.
+            slot.release()
+
+    return StreamingResponse(send_body(), status_code=result.status, headers=headers)
