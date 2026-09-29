@@ -99,8 +99,14 @@ function renderItem(item, index, total) {
     media.setAttribute('webkit-playsinline', 'true')
     media.preload = 'metadata'
   } else {
-    media.loading = 'lazy'
+    // 不用 loading="lazy"：微信内置浏览器对懒加载不可靠，第一张在屏幕上也可能不触发，
+    // 用户看到的就是一个裂开的灰块。一条链接最多六张，省这点流量不值。
+    media.decoding = 'async'
     media.alt = ''
+  }
+  media.onerror = () => {
+    box.classList.add('failed')
+    setError('第 ' + (index + 1) + ' 个没加载出来：可能是隧道太慢或这一张的图床节点不通，再点一次「开始解析」')
   }
 
   const bar = document.createElement('div')

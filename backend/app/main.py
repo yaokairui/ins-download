@@ -109,6 +109,16 @@ def create_app(
             return JSONResponse(status_code=err.status, content={"code": err.code, "message": err.message})
         return await call_next(request)
 
+    @app.middleware("http")
+    async def fresh_html(request: Request, call_next):
+        # 手机（尤其微信内置浏览器）会缓存页面文件，改完之后用户看到的还是旧的。
+        # 整个 /app 都走 no-cache：只有三个小文件，且没变时浏览器只会拿 304。
+        # 只给 HTML 加不够——HTML 新了、app.js 还是缓存里的旧版，照样是旧行为。
+        response = await call_next(request)
+        if request.url.path == "/app" or request.url.path.startswith("/app/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.exception_handler(AppError)
     async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
         # The client only ever sees exc.message. The upstream reason stays here,

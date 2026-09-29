@@ -2,10 +2,9 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src 'self' data:; media-src 'self'; script-src 'self'"
-    />
+    <!-- 刻意不设 CSP：微信内置浏览器会往页面里注入自己的脚本，
+         script-src 'self' 会把它一起拦掉，iOS 微信里表现为图片全是裂的。
+         页面没有任何 innerHTML，图片地址也钉死在本域，这层防护当前不解决问题只制造问题。 -->
     <meta name="referrer" content="no-referrer" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#f2f2f7" />

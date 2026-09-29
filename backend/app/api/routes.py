@@ -144,6 +144,12 @@ async def get_media(
         raise
 
     headers = result.headers
+    # Compact, token-free line: when a phone shows a broken image this is the
+    # only way to tell "the request never arrived" from "we served it fine".
+    logger.info(
+        "media ok kind=%s bytes=%s name=%s status=%s",
+        target.media_type, sum(len(chunk) for chunk in result.chunks), target.filename, result.status,
+    )
     if dl:
         headers = {**headers, "Content-Disposition": headers["Content-Disposition"].replace("inline;", "attachment;", 1)}
 

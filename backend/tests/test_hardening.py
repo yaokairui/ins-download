@@ -560,3 +560,33 @@ def test_upstream_is_asked_not_to_compress():
     with TestClient(app) as client:
         assert client.get(path).status_code == 200
     assert seen["accept-encoding"] == "identity"
+
+
+# ---------------------------------------------------------------------------
+# 手机网页版：微信内置浏览器的两个坑（缓存 + CSP）
+# ---------------------------------------------------------------------------
+def test_web_files_are_never_served_stale():
+    # 微信/Safari 会缓存页面文件，改完之后手机上看到的还是旧行为。
+    client = TestClient(create_app(make_settings(), resolver=_one_item_resolver()))
+    with client:
+        for path in ("/app/", "/app/app.js", "/app/style.css"):
+            assert client.get(path).headers.get("cache-control") == "no-cache", path
+
+
+def test_page_has_no_csp_meta_because_wechat_injects_its_own_scripts():
+    # 页面级 CSP 的 script-src 会连微信自己注入的脚本一起拦掉，iOS 微信里
+    # 表现为图片全是裂的。这里没有 innerHTML，图片地址也钉死在本域。
+    client = TestClient(create_app(make_settings(), resolver=_one_item_resolver()))
+    with client:
+        html = client.get("/app/").text
+    assert "Content-Security-Policy" not in html
+    assert 'name="referrer"' in html
+
+
+def test_images_are_not_lazy_loaded():
+    # 懒加载在微信内置浏览器里不可靠：第一张明明在屏幕上也可能不触发。
+    client = TestClient(create_app(make_settings(), resolver=_one_item_resolver()))
+    with client:
+        script = client.get("/app/app.js").text
+    assert "loading = 'lazy'" not in script and "loading='lazy'" not in script
+    assert "onerror" in script, "加载失败要在页面上说人话，而不是留一个裂开图标"
