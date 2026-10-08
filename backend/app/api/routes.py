@@ -8,6 +8,7 @@ import re
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings
@@ -139,11 +140,27 @@ async def get_media(
     target = target_from_token(token, settings, range_header, lite=lite)
 
     slot: asyncio.Semaphore = request.app.state.media_slots
-    await slot.acquire()
+    try:
+        # A bounded wait, because "someone else is nearly done" and "nobody will
+        # ever get a slot" are different situations, and only the second one is a
+        # refusal. Without a deadline a caller just spins forever behind slots that
+        # a phone abandoned mid-download.
+        await asyncio.wait_for(slot.acquire(), settings.media_queue_wait)
+    except TimeoutError:
+        raise ServiceBusyError(detail="media slots saturated") from None
+
+    released = False
+
+    def release() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            slot.release()
+
     try:
         result = await fetch_media(target, settings, request.app.state.http)
     except BaseException:
-        slot.release()
+        release()
         raise
 
     headers = result.headers
@@ -161,9 +178,17 @@ async def get_media(
             for chunk in result.chunks:
                 yield chunk
         finally:
-            # The whole file is already buffered, so the slot has to stay held
-            # until the last byte leaves: releasing it right after the fetch let
-            # N slow clients buffer N files at once, i.e. unbounded memory.
-            slot.release()
+            release()
 
-    return StreamingResponse(send_body(), status_code=result.status, headers=headers)
+    # The whole file is already buffered, so the slot has to stay held until the
+    # last byte leaves: releasing it right after the fetch let N slow clients
+    # buffer N files at once, i.e. unbounded memory. The hand-back also has to be
+    # *guaranteed* when the phone hangs up halfway: a suspended generator's
+    # `finally` only runs whenever the garbage collector gets to it, and two
+    # abandoned downloads were measured holding both slots permanently.
+    return StreamingResponse(
+        send_body(),
+        status_code=result.status,
+        headers=headers,
+        background=BackgroundTask(release),
+    )

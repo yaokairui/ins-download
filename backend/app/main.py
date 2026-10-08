@@ -1,6 +1,10 @@
 """FastAPI application factory.
 
-Run locally:  uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+Run it with:  uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers
+
+``--no-proxy-headers`` is not cosmetic. By default uvicorn rewrites the client
+address from the *leftmost* ``X-Forwarded-For`` entry, which is whatever the
+caller typed, so leaving it off hands every stranger a fresh rate-limit budget.
 """
 
 from __future__ import annotations
@@ -27,6 +31,19 @@ logger = logging.getLogger("ins")
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
+def safe_log_path(path: str) -> str:
+    """Drop the media token before anything reaches the log.
+
+    ``/media/{token}/{name}`` carries a signed Instagram address in the URL, and a
+    server log full of those is a log full of things this service exists to keep
+    out of other people's hands. The filename alone still says which item broke.
+    """
+    parts = path.split("/")
+    if len(parts) == 4 and parts[1] == "media":
+        return f"/media/{parts[3]}"
+    return path
+
+
 def configure_logging(debug: bool) -> None:
     logging.basicConfig(
         level=logging.DEBUG if debug else logging.INFO,
@@ -47,6 +64,10 @@ async def lifespan(app: FastAPI):
             settings.media_total_timeout,
             connect=settings.media_connect_timeout,
             read=settings.media_read_timeout,
+            # Waiting for a connection out of the pool is a *local* queue, not a
+            # network stall: inheriting the 300 s request timeout here would make
+            # one jammed pool look identical to one slow CDN edge for five minutes.
+            pool=settings.media_connect_timeout,
         ),
         follow_redirects=False,
         limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
@@ -99,13 +120,19 @@ def create_app(
     async def limit_body_size(request: Request, call_next):
         # A parse body is one short URL; anything bigger is a probe or a mistake,
         # and pydantic would otherwise buffer it whole before rejecting it.
+        # This has to be decided from the headers alone, and it has to cover the
+        # case where *no* length is declared: FastAPI reads the whole body before
+        # the rate-limit dependency ever runs, so a chunked POST was the one shape
+        # that got an unbounded buffer with no per-IP accounting attached.
+        if request.method not in ("POST", "PUT", "PATCH"):
+            return await call_next(request)
         declared = request.headers.get("content-length", "")
-        if (
-            request.method in ("POST", "PUT", "PATCH")
-            and declared.isdigit()
-            and int(declared) > settings.max_parse_body_bytes
-        ):
+        err = None
+        if "transfer-encoding" in request.headers or not declared.isdigit():
+            err = PayloadTooLargeError(detail="body must declare content-length")
+        elif int(declared) > settings.max_parse_body_bytes:
             err = PayloadTooLargeError(detail=f"content-length={declared}")
+        if err is not None:
             return JSONResponse(status_code=err.status, content={"code": err.code, "message": err.message})
         return await call_next(request)
 
@@ -124,7 +151,7 @@ def create_app(
         # The client only ever sees exc.message. The upstream reason stays here,
         # otherwise "private" and "rate limited by Instagram" look identical.
         level = logging.WARNING if exc.status >= 500 else logging.INFO
-        logger.log(level, "%s %s -> %s (%s)", request.method, request.url.path, exc.code, exc.detail or "-")
+        logger.log(level, "%s %s -> %s (%s)", request.method, safe_log_path(request.url.path), exc.code, exc.detail or "-")
         return JSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
 
     @app.exception_handler(RequestValidationError)
@@ -134,14 +161,14 @@ def create_app(
 
     @app.exception_handler(httpx.HTTPError)
     async def httpx_handler(request: Request, exc: httpx.HTTPError) -> JSONResponse:
-        logger.warning("httpx error on %s: %s", request.url.path, exc)
+        logger.warning("httpx error on %s: %s", safe_log_path(request.url.path), exc)
         err = MediaFetchError(detail=type(exc).__name__)
         return JSONResponse(status_code=err.status, content={"code": err.code, "message": err.message})
 
     @app.exception_handler(Exception)
     async def unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
         # Full traceback stays in the server log; the client gets one safe sentence.
-        logger.exception("unhandled error on %s", request.url.path)
+        logger.exception("unhandled error on %s", safe_log_path(request.url.path))
         err = AppError()
         return JSONResponse(status_code=err.status, content={"code": err.code, "message": err.message})
 

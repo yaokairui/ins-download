@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 
+import pytest
 from PIL import Image
 from fastapi.testclient import TestClient
 
@@ -158,3 +159,53 @@ def test_lite_renames_the_download_suffix_to_match_the_real_bytes():
     assert 'filename="' in lite.headers["content-disposition"]
     assert lite.headers["content-disposition"].endswith('.jpg"'), lite.headers["content-disposition"]
     assert edge_of(lite.content)[2] == "JPEG"
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-08 复查：压缩永远只能锦上添花——既不能变成 500，也不能换掉画面
+# ---------------------------------------------------------------------------
+def _png_claiming(width: int, height: int) -> bytes:
+    """A few dozen bytes whose header claims an enormous picture."""
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
+
+
+def test_a_picture_that_only_claims_to_be_huge_is_never_decoded():
+    """「10000x10000」是几十个字节的 PNG 头可以说出来的话，信了就是几百兆内存。"""
+    wide = _png_claiming(10000, 10000)  # 100M 像素：Pillow 只警告，照样给你解码
+    assert shrink_image(wide, max_edge=1080, quality=82) is wide
+
+    bomb = _png_claiming(30000, 30000)  # 超出 Pillow 两倍红线：抛的又不是 OSError
+    assert shrink_image(bomb, max_edge=1080, quality=82) is bomb
+
+
+def _animated(fmt: str) -> bytes:
+    first = Image.new("P", (1440, 1800), 30)
+    second = Image.new("P", (1440, 1800), 200)
+    buf = io.BytesIO()
+    first.save(buf, format=fmt, save_all=True, append_images=[second], duration=200, loop=0)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["GIF", "WEBP"])
+def test_animated_pictures_are_left_alone(fmt):
+    """动图压成静帧不是省流量，是换了张图；而且 Pillow 打开 GIF 时还数不出帧数。"""
+    data = _animated(fmt)
+    assert shrink_image(data, max_edge=1080, quality=82) is data
+
+
+def test_exif_orientation_is_applied_before_the_size_cap():
+    """带旋转标记的图：不先转就压错边，发出去还是躺着的。"""
+    exif = Image.Exif()
+    exif[274] = 6  # Orientation 6 = 需要顺时针转 90°
+    buf = io.BytesIO()
+    Image.new("RGB", (900, 1800), (20, 120, 220)).save(buf, format="JPEG", quality=95, exif=exif)
+    width, height, _fmt = edge_of(shrink_image(buf.getvalue(), max_edge=1080, quality=82))
+    assert width > height, f"旋转标记没生效，压出来是 {width}x{height}"

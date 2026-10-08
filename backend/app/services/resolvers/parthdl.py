@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import threading
 
 from ...errors import (
     AppError,
@@ -146,12 +147,25 @@ class ParthDlResolver(InstagramResolver):
                 return InstagramDownloader(quiet=True, verbose=False)
 
         self._factory = downloader_factory
+        # One downloader per thread, not one per request. parth-dl's own
+        # 30-hits-a-minute counter lives inside the instance, so building a fresh
+        # one for every link reset it before it could ever trip — the only thing
+        # standing between this machine and an Instagram block quietly never ran.
+        # Per thread instead of one shared instance because the downloader holds an
+        # HTTP session, and sessions are not safe to drive from two threads.
+        self._local = threading.local()
+
+    def _downloader(self):
+        existing = getattr(self._local, "downloader", None)
+        if existing is None:
+            existing = self._local.downloader = self._factory()
+        return existing
 
     def resolve(self, url: str) -> ResolvedMedia:
         from parth_dl import DownloadError, NetworkError, RateLimitError, ValidationError
 
         try:
-            info = self._factory().get_info(url)
+            info = self._downloader().get_info(url)
             if not isinstance(info, dict):
                 raise ParseFailedError(detail=f"info is {type(info).__name__}")
             # Normalising inside the try: a shape parth-dl changed under us must

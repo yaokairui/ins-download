@@ -16,15 +16,35 @@ import io
 import logging
 
 from PIL import Image, UnidentifiedImageError
+from PIL import ImageOps
 
 logger = logging.getLogger("ins.image")
 
 # Absurd input is refused before it is decoded: Pillow will happily allocate a
 # huge bitmap for a small file that claims to be 50000x50000.
 MAX_TRACKED_BYTES = 40 * 1024 * 1024
+# Decoded pixels are the thing that actually costs RAM: a 308 KB PNG can claim
+# 10000x10000 and ask for ~400 MB of buffer. Pillow's own bomb check only fires
+# above 2x its limit, so the 89M-179M band slips through with a warning only.
+MAX_DECODED_PIXELS = 40_000_000
 # Below this the re-encode is not worth the CPU or the quality loss.
 MIN_SAVING = 0.15
 SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF"}
+
+
+def _is_animated(img) -> bool:
+    """Is there a second frame? A stripped-down still would be a different picture.
+
+    `n_frames` cannot be trusted right after `Image.open`: Pillow only counts GIF
+    frames as it seeks through them, so the attribute still says 1 for a two-frame
+    animation. Asking for frame 1 is the one test that works for every format, and
+    it costs a header seek rather than a decode.
+    """
+    try:
+        img.seek(1)
+    except (EOFError, OSError, ValueError):
+        return False
+    return True
 
 
 def shrink_image(
@@ -44,16 +64,23 @@ def shrink_image(
         return data
     try:
         with Image.open(io.BytesIO(data)) as img:
-            img.load()
             if (img.format or "").upper() not in SUPPORTED_FORMATS:
                 return data
+            if img.size[0] * img.size[1] > MAX_DECODED_PIXELS:
+                return data
+            # A stripped-down still of an animated picture is a different picture;
+            # that is corruption, not compression, so the animation goes out as-is.
+            if _is_animated(img):
+                return data
+            img.load()
             if max(img.size) <= max_edge:
                 return data
 
             # Flattening alpha onto black would ruin stickers and transparent
             # logos, so anything with transparency stays a PNG.
             has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
-            working = img.convert("RGBA" if has_alpha else "RGB")
+            working = ImageOps.exif_transpose(img)
+            working = working.convert("RGBA" if has_alpha else "RGB")
             working.thumbnail((max_edge, max_edge), Image.LANCZOS)
 
             out = io.BytesIO()
@@ -62,8 +89,10 @@ def shrink_image(
             else:
                 working.save(out, format="JPEG", quality=quality, optimize=True, progressive=True)
             result = out.getvalue()
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
-        # Never a 500: the caller gets the bytes Instagram gave us.
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        # Never a 500: the caller gets the bytes Instagram gave us. The bomb error
+        # is not an OSError, so without it a picture that merely claims to be huge
+        # would break the "compression never fails" promise above.
         logger.warning("lite skipped: %s", type(exc).__name__)
         return data
 

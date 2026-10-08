@@ -108,5 +108,12 @@ def enforce(bucket: Bucket) -> Callable:
         key = f"{bucket}:{client_ip(request)}"
         if not request.app.state.limiter.allow(key, limit):
             raise RateLimitedError(detail=f"{bucket} limit {limit}/60s")
+        if bucket == "parse":
+            # One shared budget on top of the per-visitor one: Instagram throttles
+            # the machine, not the person, so twenty a minute from each of several
+            # strangers is one blocked home IP for the owner and the colleague.
+            total = settings.parse_limit_total_per_min
+            if not request.app.state.limiter.allow("parse:total", total):
+                raise RateLimitedError(detail=f"parse shared budget {total}/60s")
 
     return dependency

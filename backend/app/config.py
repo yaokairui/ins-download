@@ -53,7 +53,9 @@ class Settings:
     media_limit_per_min: int
     max_input_url_length: int
     media_max_concurrent: int
+    media_queue_wait: int
     parse_max_concurrent: int
+    parse_limit_total_per_min: int
     max_parse_body_bytes: int
     image_lite_enabled: bool
     image_lite_max_edge: int
@@ -86,9 +88,16 @@ def get_settings() -> Settings:
         # is already ~480MB, which is more than two people downloading at once
         # needs and small enough that a stranger cannot OOM the machine.
         media_max_concurrent=_int("MEDIA_MAX_CONCURRENT", 4),
+        # How long a phone may wait behind those slots before being told the
+        # server is busy. Waiting quietly is fine; spinning forever is not.
+        media_queue_wait=_int("MEDIA_QUEUE_WAIT", 20),
         # parth-dl blocks on urllib, so each parse holds a worker thread even
         # after its deadline; without a cap one caller can starve the whole app.
         parse_max_concurrent=_int("PARSE_MAX_CONCURRENT", 2),
+        # Instagram counts our hits by this machine's single source IP, not by
+        # whoever clicked, so per-visitor limits alone can still get the owner
+        # blocked for everyone.
+        parse_limit_total_per_min=_int("RATE_LIMIT_PARSE_TOTAL_PER_MIN", 30),
         max_parse_body_bytes=_int("MAX_PARSE_BODY_BYTES", 8192),
         # 网页版 ?lite=1 的重编码档位；隧道只有 ~20KB/s，原图动辄 1.8MB。
         image_lite_enabled=os.getenv("IMAGE_LITE_ENABLED", "true").lower() != "false",

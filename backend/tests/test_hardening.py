@@ -332,9 +332,13 @@ def test_media_body_is_not_copied_again_after_buffering():
     asyncio.run(scenario())
 
 
-def test_default_media_caps_keep_worst_case_memory_sane():
+def test_default_media_caps_keep_worst_case_memory_sane(monkeypatch):
     settings = make_settings(media_max_concurrent=4, max_media_bytes=64 * 1024 * 1024)
     assert settings.media_max_concurrent * settings.max_media_bytes <= 512 * 1024 * 1024
+    # get_settings() reads the developer's shell and backend/.env, so without this
+    # the "the shipped defaults are safe" claim quietly depended on the machine
+    # running the tests: one exported MAX_MEDIA_BYTES made it fail for no real bug.
+    monkeypatch.setattr(os, "environ", {})
     real = get_settings()
     assert real.media_max_concurrent * real.max_media_bytes <= 512 * 1024 * 1024, (
         "每个槽都对应一份整文件缓冲，两个默认值一起调大就会把内存吃掉"
@@ -510,23 +514,44 @@ def test_genuine_media_still_passes(real):
 
 
 def test_a_two_byte_range_window_is_served_instead_of_refused():
-    """iPhone Safari probes bytes=0-1 while scrubbing; that must not 415."""
-    async def scenario() -> None:
-        from starlette.requests import Request
+    """iPhone Safari probes bytes=0-1 while scrubbing; that must not 415.
 
+    The mock upstream honours Range and really answers 206, because a transport
+    that always said 200 made this assert a tautology: the partial-response
+    branch it is meant to protect never ran.
+    """
+    async def scenario() -> None:
         from app.api.routes import get_media
 
-        app = _media_app(media_max_concurrent=4)
+        def serve_range(request: httpx.Request) -> httpx.Response:
+            if request.headers.get("range") == "bytes=0-1":
+                return httpx.Response(
+                    206,
+                    content=b"\xff\xd8",  # too short to carry a JPEG signature
+                    headers={"content-type": "image/jpeg", "content-range": "bytes 0-1/1024"},
+                )
+            return httpx.Response(200, content=JPEG, headers={"content-type": "image/jpeg"})
+
+        transport = mock_transport(serve_range)
+        app = create_app(make_settings(media_max_concurrent=4), resolver=_one_item_resolver(), http_transport=transport)
         path = _media_path(app)
         token = path.split("/media/")[1].split("/")[0]
-        scope = {"type": "http", "app": app, "method": "GET", "path": path,
-                 "headers": [(b"range", b"bytes=0-1")], "query_string": b"",
-                 "scheme": "http", "root_path": ""}
         async with app.router.lifespan_context(app):
-            response = await get_media(token, Request(scope), dl=False, _rate=None)
-        assert response.status_code in (200, 206), response.status_code
+            response = await get_media(
+                token, _request_scope(app, path, headers=[(b"range", b"bytes=0-1")]), dl=False, _rate=None
+            )
+        assert response.status_code == 206, "两个字节也要照常给，不能当成非法类型拒掉"
+        assert response.headers["content-range"] == "bytes 0-1/1024"
 
     asyncio.run(scenario())
+
+
+def test_a_full_body_that_is_not_really_media_is_still_refused():
+    """跳过 206 的嗅探不能顺手把整文件也不嗅：只认前两字节的假 JPEG 必须 415。"""
+    from app.services.media_proxy import _magic_ok
+
+    assert _magic_ok(b"\xff\xd8", "image") is False
+    assert _magic_ok(b'{"BM":true}xxxx', "image") is False
 
 
 @pytest.mark.parametrize("value,accepted", [
@@ -590,3 +615,184 @@ def test_images_are_not_lazy_loaded():
         script = client.get("/app/app.js").text
     assert "loading = 'lazy'" not in script and "loading='lazy'" not in script
     assert "onerror" in script, "加载失败要在页面上说人话，而不是留一个裂开图标"
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-08 第二轮对抗性复查：G1–G6
+# ---------------------------------------------------------------------------
+def _request_scope(app, path: str, headers=None):
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http", "app": app, "method": "GET", "path": path,
+        "headers": headers or [], "query_string": b"", "scheme": "http", "root_path": "",
+    }
+    return Request(scope)
+
+
+def test_a_client_that_hangs_up_mid_download_gives_the_slot_back():
+    """手机切后台、微信被杀掉：下载传到一半就断，通道必须还得回来。
+
+    实测过：断连时挂起的生成器不会被立刻关闭，`finally` 里的 release 永远排不上，
+    两次中断就把两个通道占死，之后所有人点保存都只是转圈，非重启不可。
+    """
+    async def scenario() -> None:
+        import gc
+
+        from app.api.routes import get_media
+
+        app = _media_app(media_max_concurrent=1)
+        path = _media_path(app)
+        token = path.split("/media/")[1].split("/")[0]
+        async with app.router.lifespan_context(app):
+            response = await get_media(token, _request_scope(app, path), dl=False, lite=False, _rate=None)
+            body = response.body_iterator
+            await body.__anext__()  # 第一个字节已经出门，客户端此刻消失
+            del body
+            gc.collect()
+            assert app.state.media_slots._value == 0, "生成器被丢在半路时 finally 并不可靠"
+            assert response.background is not None, "断连路径必须由 background 兜底"
+            await response.background()  # Starlette 在发送结束之后一定会执行它
+            assert app.state.media_slots._value == 1, "断连之后通道必须回到可用"
+
+    asyncio.run(scenario())
+
+
+def test_two_abandoned_downloads_do_not_wedge_the_media_endpoint():
+    async def scenario() -> None:
+        import gc
+
+        from app.api.routes import get_media
+
+        app = _media_app(media_max_concurrent=1)
+        path = _media_path(app)
+        token = path.split("/media/")[1].split("/")[0]
+        async with app.router.lifespan_context(app):
+            first = await get_media(token, _request_scope(app, path), _rate=None)
+            await first.body_iterator.__anext__()
+            abandoned = first.body_iterator
+            del abandoned
+            gc.collect()
+            await first.background()  # 客户端断开时 Starlette 做的事
+            second = await get_media(token, _request_scope(app, path), _rate=None)
+            assert app.state.media_slots._value == 0, "第二次下载要能拿到通道"
+            async for _ in second.body_iterator:
+                pass
+            assert app.state.media_slots._value == 1
+
+    asyncio.run(scenario())
+
+
+def test_a_blocked_media_slot_becomes_a_clear_answer_not_an_endless_spinner():
+    async def scenario() -> None:
+        from app.api.routes import get_media
+        from app.errors import ServiceBusyError
+
+        app = _media_app(media_max_concurrent=1, media_queue_wait=0.2)
+        path = _media_path(app)
+        token = path.split("/media/")[1].split("/")[0]
+        async with app.router.lifespan_context(app):
+            await app.state.media_slots.acquire()
+            with pytest.raises(ServiceBusyError):
+                await get_media(token, _request_scope(app, path), _rate=None)
+            assert app.state.media_slots._value == 0, "排队超时不能顺手占走一个通道"
+
+    asyncio.run(scenario())
+
+
+def test_lite_re_encode_does_not_freeze_the_event_loop(monkeypatch):
+    """重编码是纯 CPU 活：压在事件循环上，压一张图的时间里别人一个字节都收不到。"""
+    import app.services.media_proxy as mp
+
+    calls: list[int] = []
+
+    def slow_encode(data, **_kwargs):
+        calls.append(len(data))
+        time.sleep(0.25)  # 一张 1.8MB 原图在本机就是这个量级
+        return data
+
+    monkeypatch.setattr(mp, "shrink_image", slow_encode)
+
+    async def scenario() -> None:
+        app = _media_app()
+        path = _media_path(app)
+        token = path.split("/media/")[1].split("/")[0]
+        target = mp.target_from_token(token, make_settings(), None, lite=True)
+        gaps: list[float] = []
+        stop = False
+
+        async def ticker() -> None:
+            last = time.perf_counter()
+            while not stop:
+                await asyncio.sleep(0.005)
+                now = time.perf_counter()
+                gaps.append(now - last)
+                last = now
+
+        task = asyncio.create_task(ticker())
+        try:
+            async with app.router.lifespan_context(app):
+                await mp.fetch_media(target, make_settings(), app.state.http)
+        finally:
+            stop = True
+            await task
+        assert calls, "压缩压根没跑起来，这个测试就只是在骗自己"
+        assert gaps and max(gaps) < 0.1, f"事件循环被压缩挡住了 {max(gaps):.2f}s"
+
+    asyncio.run(scenario())
+
+
+def test_a_chunked_parse_body_is_refused_before_it_is_buffered():
+    """上限只看 Content-Length 的话，分块请求就绕过了它，而且是在限流之前整个读进内存。"""
+    resolver = _one_item_resolver()
+    client = TestClient(create_app(make_settings(), resolver=resolver), client=("192.168.0.9", 5000))
+
+    def junk():
+        block = b'{"url":"' + b"x" * 8192
+        for _ in range(64):
+            yield block
+
+    with client:
+        response = client.post("/api/instagram/parse", content=junk())
+    assert response.status_code == 413
+    assert response.json()["code"] == "payload_too_large"
+    assert resolver.calls == [], "没读完请求体之前不应该去打 Instagram"
+
+
+def test_the_shared_parse_budget_protects_this_machines_ip():
+    """Instagram 按本机这一个出口 IP 记账：访客各限各的，加起来照样能把主人封掉。"""
+    settings = make_settings(rate_limit_enabled=True, parse_limit_per_min=100, parse_limit_total_per_min=3)
+    client = TestClient(create_app(settings, resolver=_one_item_resolver()), client=("192.168.0.9", 50000))
+    codes: list[int] = []
+    with client:
+        for i in range(5):
+            response = client.post(
+                "/api/instagram/parse",
+                json={"url": "https://www.instagram.com/p/AbC123def/"},
+                headers={"cf-connecting-ip": f"8.8.8.{i}"},
+            )
+            codes.append(response.status_code)
+    assert codes[:3] == [200, 200, 200]
+    assert codes[3:] == [429, 429]
+
+
+def test_a_lite_image_is_never_served_in_byte_ranges():
+    """压缩结果是另一份文件，切不得：切了就等于把原图当成省流量档发出去。"""
+    from app.services.media_proxy import target_from_token
+    from app.utils.tokens import issue_token
+
+    settings = make_settings()
+    token = issue_token({"u": CDN_IMAGE, "k": "image", "s": "AbC123def", "i": 0}, settings.secret_key, 600)
+    lite = target_from_token(token, settings, "bytes=0-99", lite=True)
+    assert lite.range_header is None, "带 lite 的图不能转发 Range"
+    whole = target_from_token(token, settings, "bytes=0-99", lite=False)
+    assert whole.range_header == "bytes=0-99", "视频还要拖动进度条，Range 得留着"
+
+
+def test_media_errors_never_log_the_signed_token():
+    """/media/{token}/{name} 里那段 token 解出来就是 Instagram 签名直链，日志不是放它的地方。"""
+    from app.main import safe_log_path
+
+    assert safe_log_path("/media/eyJ1aVwiOiIxMjM0NTY3ODkw/ins_AbC123_1.jpg") == "/media/ins_AbC123_1.jpg"
+    assert safe_log_path("/api/instagram/parse") == "/api/instagram/parse"
+    assert safe_log_path("/media/short") == "/media/short"

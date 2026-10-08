@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
 
 import httpx
+from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings
 from ..errors import (
@@ -28,7 +29,7 @@ from ..errors import (
     UnsupportedMediaTypeError,
 )
 from ..utils.tokens import verify_token
-from .image_lite import content_type_of, shrink_image
+from .image_lite import MAX_TRACKED_BYTES, content_type_of, shrink_image
 from .resolvers.parthdl import extension_for
 
 # Instagram only ever serves media from these registered domains.
@@ -163,6 +164,12 @@ def target_from_token(
     index = payload.get("i")
     index = index if isinstance(index, int) and 0 <= index < 100 else 0
     filename = media_filename(str(payload.get("s") or "ins"), index, source, media_type)
+    if lite and settings.image_lite_enabled and media_type == "image":
+        # A lite answer is a different document from the bytes upstream, so it has
+        # no valid byte ranges: forwarding Range here would serve the *original*
+        # under a URL the client asked to have shrunk, and the response would go on
+        # advertising Accept-Ranges for a file that no longer matches its own size.
+        range_header = None
     return MediaTarget(
         url=source,
         media_type=media_type,
@@ -305,8 +312,12 @@ async def _fetch_once(target: MediaTarget, settings: Settings, client: httpx.Asy
     )
     filename = target.filename
 
-    if target.lite and target.media_type == "image" and status != 206:
-        shrunk = shrink_image(
+    if target.lite and target.media_type == "image" and status != 206 and total <= MAX_TRACKED_BYTES:
+        # Decoding and re-encoding are pure CPU. On the event loop that would stop
+        # every other request mid-byte, so it goes to a worker thread; the media
+        # slots already cap how many of those can run at once.
+        shrunk = await run_in_threadpool(
+            shrink_image,
             b"".join(chunks),
             max_edge=settings.image_lite_max_edge,
             quality=settings.image_lite_quality,
