@@ -86,7 +86,7 @@ function summaryText(data) {
   return `${owner} · 图集 ${total} 个内容（${parts.join(' + ')}）`
 }
 
-function renderItem(item, index, total) {
+function renderItem(item, index, total, failures) {
   const box = document.createElement('div')
   box.className = 'item'
 
@@ -110,7 +110,13 @@ function renderItem(item, index, total) {
   }
   media.onerror = () => {
     box.classList.add('failed')
-    setError('第 ' + (index + 1) + ' 个没加载出来：可能是隧道太慢或这一张的图床节点不通，再点一次「开始解析」')
+    // 六张里坏三张时，只报最后一张等于把另外两张的线索抹掉了。
+    if (!failures.includes(index + 1)) failures.push(index + 1)
+    const which = failures.slice().sort((a, b) => a - b).join('、')
+    setError(
+      `${which} 号没加载出来（隧道太慢，或这几张所在的图床节点不通）。`
+      + '已经显示出来的可以先长按存下，再点「开始解析」重来。',
+    )
   }
 
   const bar = document.createElement('div')
@@ -122,7 +128,8 @@ function renderItem(item, index, total) {
   const download = document.createElement('a')
   download.className = 'download'
   download.href = `${shown}${shown.includes('?') ? '&' : '?'}dl=1`
-  download.download = url.split('/').pop() || 'media'
+  // 不写 download 属性：省流量档实际发出去的是 JPEG 还是 PNG 只有后端知道，
+  // 名字由响应头的 Content-Disposition 定，才不会后缀和字节对不上。
   download.textContent = '下载'
 
   bar.append(order, download)
@@ -133,7 +140,8 @@ function renderItem(item, index, total) {
 function render(data) {
   gridEl.textContent = ''
   summaryEl.textContent = summaryText(data)
-  data.items.forEach((item, index) => gridEl.append(renderItem(item, index, data.items.length)))
+  const failures = []
+  data.items.forEach((item, index) => gridEl.append(renderItem(item, index, data.items.length, failures)))
   resultEl.hidden = false
 }
 
@@ -170,6 +178,7 @@ pasteBtn.addEventListener('click', async () => {
     urlInput.value = found
     hintEl.textContent = '已读取剪贴板'
     setError('')
+    remember()
     syncButtons()
   } catch (error) {
     setError('浏览器没允许读取剪贴板，请长按上面的输入框粘贴')
@@ -179,6 +188,7 @@ pasteBtn.addEventListener('click', async () => {
 urlInput.addEventListener('input', () => {
   hintEl.textContent = ''
   setError('')
+  remember()
   syncButtons()
 })
 
@@ -191,10 +201,37 @@ clearBtn.addEventListener('click', () => {
   hintEl.textContent = ''
   resultEl.hidden = true
   setError('')
+  remember()
   syncButtons()
   urlInput.focus()
 })
 
+// 点「下载」是有可能把这一页顶掉的（微信内置浏览器就经常不理 download 属性），
+// 回来时链接还在输入框里，不至于重新复制一遍、再等一次解析。结果不存：地址里的
+// token 半小时就过期，存下来的只会是一排裂开的图。
+const LAST_URL_KEY = 'ins.last-url'
+
+function remember() {
+  try {
+    sessionStorage.setItem(LAST_URL_KEY, urlInput.value)
+  } catch (error) {
+    // 无痕模式写不进去，少一点便利而已，不该挡住正事
+  }
+}
+
+function restore() {
+  try {
+    const last = sessionStorage.getItem(LAST_URL_KEY)
+    if (last && !urlInput.value.trim()) {
+      urlInput.value = last
+      hintEl.textContent = '上一条链接还在这里'
+    }
+  } catch (error) {
+    // 同上
+  }
+}
+
 // 打开页面时不读剪贴板：iOS 没有用户操作根本读不到，桌面 Chrome 还会莫名弹一次
 // 「xxx 想读取你的剪贴板」。要读就点上面的「粘贴链接」，也不自动解析。
+restore()
 syncButtons()

@@ -9,6 +9,7 @@ const assert = require('node:assert')
 const { createWx, loadPage, parseResult } = require('./wx-mock')
 const { API_BASE_URL } = require('../../miniprogram/config')
 const { findInstagramUrl } = require('../../miniprogram/utils/ins-url')
+const { connectError, DOMAIN_ERROR, TUNNEL_ERROR, NETWORK_ERROR } = require('../../miniprogram/utils/api')
 
 const IG_URL = 'https://www.instagram.com/reel/AbC123defXY/'
 const flush = () => new Promise((resolve) => setImmediate(resolve))
@@ -431,7 +432,8 @@ test('相册权限存到一半被关掉：已存好的数量还是要告诉用�
   await page.onParse()
   await page.onSaveAll()
   assert.strictEqual(calls.saveImage.length, 2, '第二个文件试过了，权限已经没了')
-  assert.strictEqual(page.data.doneLabel, '已保存 1 个文件', '不能因为报错就把已保存的数量丢掉')
+  assert.strictEqual(page.data.doneLabel, '已保存 1 个文件，还差 2 个（相册权限没开）',
+    '已保存的数量要说，剩下那两个是"没来得及试"，报成失败会把人引去查网络')
   assert.strictEqual(page.data.saving, false)
   assert.strictEqual(calls.modal.length, 1)
   assert.strictEqual(calls.modal[0].title, '需要相册权限')
@@ -490,4 +492,125 @@ test('清空按钮把输入框和结果一起清掉', async () => {
   assert.strictEqual(page.data.url, '')
   assert.strictEqual(page.data.result, null)
   assert.strictEqual(page.data.error, '')
+})
+
+// ---------------------------------------------------------------------------
+// 2026-10-08 复查：一轮保存还没跑完就动别的东西，会发生什么
+// ---------------------------------------------------------------------------
+test('保存还没跑完就再点解析，不会把"保存中"的状态抹掉', async () => {
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult() }),
+    authSetting: true,
+    downloadDelay: 40,
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  const running = page.onSaveAll()
+  await page.onParse()
+  assert.strictEqual(page.data.saving, true, '上一轮还在写相册，界面不能变成"没在保存"')
+  await page.onSaveAll()
+  assert.strictEqual(calls.downloadFile.length, 2, '不能同时跑两轮：相册顺序会乱，数量也说不清是谁的')
+  await running
+})
+
+test('换了一条链接，上一轮保存的完成数不再写到当前界面', async () => {
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult() }),
+    authSetting: true,
+    downloadDelay: 40,
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  const running = page.onSaveAll()
+  await page.onParse() // 换了内容：上一轮那几个文件说的是另一条帖子
+  await running
+  assert.strictEqual(page.data.doneLabel, '', '不能把旧那条帖子的"已保存 2 个"盖在新结果上')
+  assert.strictEqual(page.data.saving, false, '旧的一轮确实跑完了，通道要还回来')
+  assert.strictEqual(calls.toast.length, 0, '旧一轮的结果不该再弹提示打扰当前操作')
+})
+
+test('重一次点保存只补剩下的那几个，不重复往相册里塞', async () => {
+  const items = [
+    { type: 'image', url: 'https://x/media/t0', index: 0 },
+    { type: 'image', url: 'https://x/media/t1', index: 1 },
+  ]
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult({ items }) }),
+    authSetting: true,
+    downloadFails: [1], // 第一轮里第一个下载失败
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  await page.onSaveAll()
+  assert.strictEqual(page.data.doneLabel, '已保存 1 个文件，1 个失败：下载未完成：abort')
+  await page.onSaveAll()
+  assert.strictEqual(calls.downloadFile.length, 3, '只该重下失败那一个：2 + 1')
+  assert.strictEqual(calls.saveImage.length, 2, '已经进相册的那张不能再塞一遍，喂给 AI 的全是重复图')
+  assert.strictEqual(page.data.doneLabel, '已保存 2 个文件')
+})
+
+test('全部存好之后再点保存不重跑一遍', async () => {
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult() }),
+    authSetting: true,
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  await page.onSaveAll()
+  const before = calls.downloadFile.length
+  await page.onSaveAll()
+  assert.strictEqual(calls.downloadFile.length, before, '一张都不该再下')
+  assert.ok(calls.toast.some((t) => t.title === '这一批都已经存好了'))
+})
+
+test('每个下载都带超时预算，而且模拟会真的执行它', async () => {
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult() }),
+    authSetting: true,
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  await page.onSaveAll()
+  const budgets = calls.downloadOpts.map((entry) => entry.timeout)
+  // 真机默认只等 60 秒；隧道实测 14~60KB/s，三路并发分摊下来一张 1.8MB 原图就要
+  // 几分钟。少了这个参数，测试全绿而手机上必挂——和上次 filePath 是同一类坑。
+  assert.strictEqual(budgets.length, 2)
+  assert.ok(budgets.every((t) => typeof t === 'number' && t >= 300000), `超时预算太小：${budgets}`)
+})
+
+test('隧道慢过预算就是失败，不会假装下完了', async () => {
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult({ type: 'image', items: [{ type: 'image', url: 'https://x/media/t0', index: 0 }] }) }),
+    authSetting: true,
+    downloadDelay: 700000, // 比 save.js 给的预算还慢
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  await page.onSaveAll()
+  assert.match(page.data.doneLabel, /下载未完成：timeout/)
+  assert.strictEqual(calls.saveImage.length, 0, '没下完的文件不能写进相册')
+})
+
+test('预览走省流量档，存进相册的仍然是原图', async () => {
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult() }),
+    authSetting: true,
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  const [image, video] = page.data.result.items
+  assert.ok(image.previewUrl.endsWith('?lite=1'), '九宫格里的缩略图不该拉 1.8MB 原图')
+  assert.ok(!image.downloadUrl.includes('lite'), '存相册的那条地址必须还是原图')
+  assert.strictEqual(video.previewUrl, video.downloadUrl, '视频不压：压一次省的那点带宽不值 CPU')
+  await page.onSaveAll()
+  assert.ok(calls.downloadFile.every((url) => !url.includes('lite=1')), '进相册的不能是被压过的版本')
+})
+
+test('隧道域名解析不了时，说的是域名可能换了', () => {
+  const tunnel = 'https://screensaver-animals-moscow.trycloudflare.com'
+  const lan = 'http://192.168.0.96:8000'
+  assert.strictEqual(connectError('request:fail ERR_NAME_NOT_RESOLVED', tunnel), TUNNEL_ERROR)
+  assert.strictEqual(connectError('request:fail url not in domain list', tunnel), DOMAIN_ERROR)
+  assert.strictEqual(connectError('request:fail', lan), NETWORK_ERROR)
+  assert.strictEqual(connectError('request:fail ERR_CONNECTION_REFUSED', lan), DOMAIN_ERROR)
 })

@@ -10,6 +10,7 @@ function createWx(options = {}) {
   const calls = {
     request: [],
     downloadFile: [],
+    downloadOpts: [],
     saveImage: [],
     saveVideo: [],
     toast: [],
@@ -78,11 +79,25 @@ function createWx(options = {}) {
       if (outcome && typeof outcome.then === 'function') outcome.then(done)
       else done(outcome)
     },
-    downloadFile({ url, success, fail }) {
+    downloadFile({ url, timeout, success, fail }) {
       const which = calls.downloadFile.length + 1
+      // 真机没传 timeout 时用 60000（app.json 的 networkTimeout 默认值），
+      // 这里照抄，免得"没传超时"在测试里看起来和"传了个大超时"一模一样。
+      const budget = typeof timeout === 'number' ? timeout : 60000
+      const delay = options.downloadDelay || 0
       calls.downloadFile.push(url)
+      calls.downloadOpts.push({ url, timeout })
       calls.inFlight += 1
       calls.maxInFlight = Math.max(calls.maxInFlight, calls.inFlight)
+      // downloadDelay 代表"这一整条下载要多久"。超出预算就必须真的失败一次：
+      // 上一回真机事故就是因为模拟把调用方传的参数吞了，22 条测试全绿也看不见。
+      if (delay > budget) {
+        setTimeout(() => {
+          calls.inFlight -= 1
+          fail({ errMsg: 'downloadFile:fail timeout' })
+        }, 0)
+        return
+      }
       // 真实接口是异步回调；这里也必须异步，否则并发数测不出来
       setTimeout(() => {
         calls.inFlight -= 1

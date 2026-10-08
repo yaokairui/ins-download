@@ -1,4 +1,4 @@
-const { toApiUrl } = require('./api')
+const { toApiUrl, connectError, NETWORK_ERROR } = require('./api')
 
 const ALBUM_SCOPE = 'scope.writePhotosAlbum'
 
@@ -40,7 +40,10 @@ function download(item) {
     const url = toApiUrl(item.url)
     wx.downloadFile({
       url,
-      timeout: 180000,
+      // 免费隧道实测 14~60KB/s，Instagram 原图常见 1.8MB：三路并发分摊下来一张图
+      // 就要四五分钟。微信给的默认值（60 秒）在这个速度下必然掐断大文件，所以按
+      // 「最慢那张图也能等完」来定，而不是按「感觉够了」。
+      timeout: 600000,
       success(res) {
         // wx.downloadFile 的结果只在 tempFilePath 里，没有 filePath 这个字段。
         // 之前顺着模拟数据写了 res.filePath，真机上等于把成功的下载判成失败。
@@ -64,7 +67,11 @@ function download(item) {
         // 所以把去掉前缀的原因带出来（个人自用工具，宁可多显示一点）。
         const short = detail.replace(/^downloadFile:fail\s*/i, '').slice(0, 40) || '未知原因'
         if (/url|domain|非法/i.test(detail)) {
+          // 地址被微信的域名白名单拦掉了：这是配置问题，不是网络断了
           reject(new Error(`下载地址被拦：${short}`))
+        } else if (connectError(detail) !== NETWORK_ERROR) {
+          // 解析不了、连不上：多半是隧道重启后随机域名变了，照解析那边同一句话说
+          reject(new Error(connectError(detail)))
         } else {
           reject(new Error(`下载未完成：${short}`))
         }
@@ -139,6 +146,7 @@ async function saveAll(items, onProgress) {
   let failed = 0
   let reason = ''
   let needSetting = false
+  const savedItems = []
   for (let index = 0; index < items.length; index += 1) {
     onProgress(index + 1, items.length, 'album')
     const entry = downloaded[index]
@@ -146,6 +154,9 @@ async function saveAll(items, onProgress) {
       if (entry.error) throw entry.error
       await writeToAlbum(entry.path, items[index].type)
       saved += 1
+      // 哪几个已经进相册了要说得出来：剩下的下一次只补剩下的，
+      // 不然重一次点就把好的那几个再存一遍，相册里全是重复。
+      savedItems.push(items[index])
     } catch (err) {
       if (err && err.needSetting) {
         needSetting = true
@@ -155,7 +166,7 @@ async function saveAll(items, onProgress) {
       if (!reason) reason = (err && err.message) || '保存失败'
     }
   }
-  return { saved, failed, reason, needSetting }
+  return { saved, failed, reason, needSetting, savedItems }
 }
 
 module.exports = { ensureAlbumAuth, saveAll }

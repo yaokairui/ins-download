@@ -38,7 +38,7 @@
       <image
         wx:if="{{result.items[0].type === 'image'}}"
         class="single"
-        src="{{result.items[0].downloadUrl}}"
+        src="{{result.items[0].previewUrl}}"
         mode="widthFix"
         data-index="0"
         bindtap="onPreview"
@@ -63,7 +63,7 @@
         <image
           wx:if="{{item.type === 'image'}}"
           class="thumb"
-          src="{{item.downloadUrl}}"
+          src="{{item.previewUrl}}"
           mode="aspectFill"
           lazy-load
         />
