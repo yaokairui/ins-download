@@ -617,6 +617,20 @@ def test_images_are_not_lazy_loaded():
     assert "onerror" in script, "加载失败要在页面上说人话，而不是留一个裂开图标"
 
 
+def test_web_page_still_uses_the_renditions_it_is_supposed_to():
+    """网页版这三条只存在于 app.js 里，后端测试看不见就等于没有。"""
+    client = TestClient(create_app(make_settings(), resolver=_one_item_resolver()))
+    with client:
+        script = client.get("/app/app.js").text
+    assert "?lite=1" in script, "网页版图片必须走省流量档：隧道上一张原图要等一分多钟"
+    assert "download.download =" not in script, (
+        "文件名交给 Content-Disposition：省流量档实际是 JPEG 还是 PNG 只有后端知道，"
+        "客户端自己起名会让后缀和真实字节对不上"
+    )
+    assert "failures.push" in script, "六张坏三张时不能只报最后那一张"
+    assert "sessionStorage" in script, "点下载把页面顶掉之后，用户粘的链接不该没了"
+
+
 # ---------------------------------------------------------------------------
 # 2026-10-08 第二轮对抗性复查：G1–G6
 # ---------------------------------------------------------------------------

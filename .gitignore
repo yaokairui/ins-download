@@ -22,3 +22,11 @@ miniprogram/.idea/
 
 .DS_Store
 Thumbs.db
+
+# 临时验证产物（含签名媒体地址，不要提交）
+/items.txt
+/p.json
+/uu.txt
+/live-out/
+backend/live_*.jpg
+backend/live_*.mp4

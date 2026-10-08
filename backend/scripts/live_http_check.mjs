@@ -41,8 +41,21 @@ async function download(absoluteUrl, headers = {}) {
 }
 
 function looksLikeMedia(buffer, type) {
-  if (type === 'image') return buffer.subarray(0, 3).toString('hex') === 'ffd8ff' || buffer.subarray(1, 4).toString() === 'PNG'
-  return buffer.subarray(4, 8).toString() === 'ftyp' || buffer.subarray(0, 4).toString('hex') === '1a45dfa3'
+  const head = buffer.subarray(0, 12)
+  const hex = head.toString('hex')
+  const text = head.toString('latin1')
+  if (type === 'image') {
+    // 和后端 _magic_ok 同一套判断：漏了 PNG/GIF/WEBP 就会把自己的验收脚本
+    // 变成"图没问题，是脚本说你有问题"。位置也要对，子串匹配曾经让 {"BM":true}
+    // 冒充 PNG 过关。
+    return hex.startsWith('ffd8ff')
+      || hex.startsWith('89504e470d0a1a0a')
+      || text.startsWith('GIF87a') || text.startsWith('GIF89a')
+      || (text.startsWith('RIFF') && text.slice(8, 12) === 'WEBP')
+  }
+  return text.slice(4, 8) === 'ftyp' || text.slice(4, 8) === 'styp'
+    || text.slice(4, 8) === 'moov' || text.slice(4, 8) === 'mdat'
+    || hex.startsWith('1a45dfa3') || text.startsWith('OggS')
 }
 
 let failures = 0
@@ -78,6 +91,19 @@ async function run({ label, url }) {
     )
     if (!ok || declared !== full.buffer.length) failures += 1
 
+    if (item.type === 'image') {
+      // 省流量档是网页版唯一的看图路径，真机上坏一次就是整页灰块，必须实测。
+      const lite = await download(`${BASE}${mediaUrl.pathname}?lite=1`)
+      const liteOk = lite.status === 200
+        && looksLikeMedia(lite.buffer, 'image')
+        && lite.buffer.length <= full.buffer.length
+      console.log(
+        `  ${liteOk ? '[ OK  ]' : '[FAIL ]'} lite 省流量档: HTTP ${lite.status} ${lite.buffer.length}B ` +
+          `(原图 ${full.buffer.length}B) ${lite.headers.get('content-type')}`,
+      )
+      if (!liteOk) failures += 1
+    }
+
     if (item.index === 0) {
       const partial = await download(`${BASE}${mediaUrl.pathname}`, { Range: 'bytes=0-1023' })
       console.log(`  ${partial.status === 206 ? '[ OK  ]' : '[FAIL ]'} Range 分片: HTTP ${partial.status} ` +
@@ -91,7 +117,9 @@ console.log(`后端: ${BASE}`)
 const health = await fetch(`${BASE}/healthz`).then((r) => r.json())
 console.log(`healthz: ${JSON.stringify(health)}`)
 
-const bad = await fetch(`${BASE}/media/not-a-real-token`)
+// 路由是 /media/{token}/{name}：漏掉最后那一段会先撞上 404，于是这条永远报失败，
+// 健康的后端也会被自己的验收脚本判成"1 项失败"。
+const bad = await fetch(`${BASE}/media/not-a-real-token/ins_x_1.jpg`)
 console.log(`乱造的 token: HTTP ${bad.status} ${JSON.stringify(await bad.json())}`)
 if (bad.status !== 400) failures += 1
 

@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.config import get_settings  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.services.media_proxy import _magic_ok  # noqa: E402
 
 CASES = [
     ("单张公开图片", "https://www.instagram.com/p/DSvblFnCXSq/"),
@@ -76,13 +77,12 @@ def check(client: TestClient, label: str, url: str) -> bool:
     first = data["items"][0]
     full = client.get(urlparse(first["url"]).path)
     body = full.content
-    magic_ok = (
-        body[:3] == b"\xff\xd8\xff"
-        if first["type"] == "image"
-        else b"ftyp" in body[:12] or body[:4] == b"\x1a\x45\xdf\xa3"
-    )
-    out = Path(os.getenv("LIVE_CHECK_DIR", ".")) / f"live_{data['shortcode']}_{first['index']}"
+    # 用后端同一套字节判断，别在这里再写一份：上一版只认 JPEG 和 "ftyp in 前 12
+    # 字节"（子串），PNG/WEBP 会被自己的验收脚本判成失败。
+    magic_ok = _magic_ok(body[:12], first["type"])
+    out = Path(os.getenv("LIVE_CHECK_DIR", "live-out")) / f"live_{data['shortcode']}_{first['index']}"
     out = out.with_suffix(".jpg" if first["type"] == "image" else ".mp4")
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(body)
     declared = full.headers.get("content-length")
     print(f"          完整下载 #{first['index']}: HTTP {full.status_code} {len(body)}B "
