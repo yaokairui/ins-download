@@ -614,3 +614,27 @@ test('隧道域名解析不了时，说的是域名可能换了', () => {
   assert.strictEqual(connectError('request:fail', lan), NETWORK_ERROR)
   assert.strictEqual(connectError('request:fail ERR_CONNECTION_REFUSED', lan), DOMAIN_ERROR)
 })
+
+test('切到后台被微信掐断：说的是"回来再点一次"，不是"网络出了点问题"', async () => {
+  const { page, calls } = start({
+    request: () => ({ statusCode: 200, data: parseResult() }),
+    authSetting: true,
+    downloadFailMsg: 'downloadFile:fail interrupted',
+  })
+  page.onInput({ detail: { value: IG_URL } })
+  await page.onParse()
+  await page.onSaveAll()
+  assert.match(page.data.doneLabel, /回到前台再点一次/)
+  assert.ok(!/网络出了点问题/.test(page.data.doneLabel), '这种失败不该推给网络')
+  assert.strictEqual(calls.saveImage.length + calls.saveVideo.length, 0)
+})
+
+test('app.json 也写了下载超时：接口参数被运行时忽略时还有一道', () => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const cfg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../miniprogram/app.json'), 'utf8'))
+  // 官方文档说接口传的 timeout 优先于 app.json；两处都写，是为了赌"其中一个真的生效"，
+  // 因为 iOS 会不会把超过 60s 的值截掉，文档没写、离线无法证实。
+  assert.ok(cfg.networkTimeout && cfg.networkTimeout.downloadFile >= 300000,
+    JSON.stringify(cfg.networkTimeout))
+})
