@@ -41,8 +41,9 @@ function download(item) {
     wx.downloadFile({
       url,
       // 免费隧道实测 14~60KB/s，Instagram 原图常见 1.8MB：三路并发分摊下来一张图
-      // 就要四五分钟。微信给的默认值（60 秒）在这个速度下必然掐断大文件，所以按
-      // 「最慢那张图也能等完」来定，而不是按「感觉够了」。
+      // 就要四五分钟，微信默认只等 60 秒，大文件必被掐断。
+      // 官方《网络能力》只写了「默认 60s」，没写上限，也没说 iOS 会不会把更大的值截回
+      // 60s —— 这一点必须真机才能确认；即使被截，失败的只是那一张，重试只补它。
       timeout: 600000,
       success(res) {
         // wx.downloadFile 的结果只在 tempFilePath 里，没有 filePath 这个字段。
@@ -66,7 +67,12 @@ function download(item) {
         // 微信只告诉我们一个 errMsg，界面上一句「网络出了点问题」排查不了，
         // 所以把去掉前缀的原因带出来（个人自用工具，宁可多显示一点）。
         const short = detail.replace(/^downloadFile:fail\s*/i, '').slice(0, 40) || '未知原因'
-        if (/url|domain|非法/i.test(detail)) {
+        if (/interrupt/i.test(detail)) {
+          // 官方《网络能力》原文：小程序进入后台后，5 秒内没结束的网络请求就回调
+          // fail interrupted。这种失败是微信主动掐的，不是服务器坏了——要说清回来
+          // 再点一次，而且现在重试只会补没存下的那几个，不会重复往相册塞。
+          reject(new Error('切到后台时微信会掐掉下载，回到前台再点一次，只补没存下的那几个'))
+        } else if (/url|domain|非法/i.test(detail)) {
           // 地址被微信的域名白名单拦掉了：这是配置问题，不是网络断了
           reject(new Error(`下载地址被拦：${short}`))
         } else if (connectError(detail) !== NETWORK_ERROR) {

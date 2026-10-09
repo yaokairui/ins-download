@@ -9,6 +9,9 @@
     "backgroundTextStyle": "dark"
   },
   "style": "v2",
+  "networkTimeout": {
+    "downloadFile": 600000
+  },
   "lazyCodeLoading": "requiredComponents",
   "sitemapLocation": "sitemap.json"
 }
