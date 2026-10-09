@@ -810,3 +810,23 @@ def test_media_errors_never_log_the_signed_token():
     assert safe_log_path("/media/eyJ1aVwiOiIxMjM0NTY3ODkw/ins_AbC123_1.jpg") == "/media/ins_AbC123_1.jpg"
     assert safe_log_path("/api/instagram/parse") == "/api/instagram/parse"
     assert safe_log_path("/media/short") == "/media/short"
+
+
+def test_the_launcher_bat_keeps_the_flag_and_the_encoding(tmp_path):
+    """双击启动后端的那个 .bat：两个都必须守住的东西。
+
+    1) `--no-proxy-headers` 少了它，uvicorn 会拿访客自己编的 X-Forwarded-For 当客户端
+       地址，限流等于没有 —— 这条全靠命令行，代码里没有任何兜底。
+    2) 文件必须是中文 Windows 的 GBK 编码。用编辑器另存成 UTF-8 之后，cmd 的批处理
+       解析器会把一行拆成两半执行（实测报 "'件里，就用' is not recognized"），
+       表面还能启动，提示文字和后面的命令却已经错了。
+    """
+    bat = Path(__file__).resolve().parents[1] / "启动后端.bat"
+    assert bat.is_file(), "README 的重启清单指着这个文件，别删"
+    text = bat.read_bytes().decode("gbk")
+    assert "--no-proxy-headers" in text
+    assert "--app-dir ." in text and "--host 0.0.0.0" in text
+    assert "uvicorn.exe" in text
+    with pytest.raises(UnicodeDecodeError):
+        bat.read_bytes().decode("utf-8")  # 被另存成 UTF-8 的话，这条会红
+    assert b"\r\n" in bat.read_bytes(), "批处理要 CRLF，LF 会让 goto/标签行为不稳"

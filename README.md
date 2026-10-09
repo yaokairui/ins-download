@@ -27,6 +27,7 @@ ins/
 │       ├── ins-url.js           剪贴板链接识别
 │       └── save.js              下载 → 存相册 → 授权处理
 ├── backend/                     Python 后端
+│   ├── 启动后端.bat             日常启动就双击它（参数写死，含 --no-proxy-headers；文件必须存 GBK）
 │   ├── app/
 │   │   ├── main.py              FastAPI 应用工厂、异常兜底
 │   │   ├── api/routes.py        /api/instagram/parse、/media/{token}、/healthz
@@ -68,7 +69,13 @@ python -m venv .venv
 # source .venv/bin/activate
 
 pip install -r requirements.txt
-uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+上面这四步**只在第一次装环境时做**。装好之后日常启动不用敲命令——直接双击
+`backend\启动后端.bat`（要绑 127.0.0.1 只给自己调试用，才手动跑下面这条）：
+
+```bash
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
 ```
 
 看到 `{"ok":true,"resolver":"parth-dl"}` 就说明好了：
@@ -156,9 +163,9 @@ cloudflared tunnel --url http://127.0.0.1:8000
 
 ### 放假回来重启清单（就这 3 步）
 
-1. 起后端（绝对路径，在**「命令提示符」窗口**里粘贴就能跑；想同时留下日志就多粘贴一段重定向）：
-   `E:\project\ins\backend\.venv\Scripts\uvicorn.exe --app-dir E:\project\ins\backend app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers`
-   带日志版（日志追加进 `backend\server.log`，出问题时靠它判断"请求根本没到"还是"到了但报错"）：
+1. 起后端：**在文件管理器里双击 `E:\project\ins\backend\启动后端.bat`**。窗口里会写明手机该填哪个地址，
+   窗口本身就是日志，别关。
+   需要把日志留到文件里时（出问题时靠它判断"请求根本没到"还是"到了但报错"），改用这条：
    `E:\project\ins\backend\.venv\Scripts\uvicorn.exe --app-dir E:\project\ins\backend app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers 1>> E:\project\ins\backend\server.log 2>>&1`
    成功的样子：另开一个浏览器标签打开 `http://127.0.0.1:8000/healthz`，看到 `{"ok":true,"resolver":"parth-dl"}`
 2. 起隧道：`"C:\Program Files (x86)\cloudflared\cloudflared.exe" tunnel --url http://127.0.0.1:8000`（这台机器已经装过 cloudflared，不需要重装、也不用注册账号），抄下打印出来的那行新的 https 地址
@@ -292,7 +299,7 @@ INS_PRIVATE_TEST_URL="https://www.instagram.com/p/私密帖子/" python scripts/
 10. parth-dl 自身依赖 Instagram 的匿名接口，**接口一变就可能整体失效**——那时只需在 `resolvers/` 下加一个新实现，其他代码不用动。
 11. **省流量档不缓存、不复用**：压缩只在内存里现做，同一条链接「先看预览」再「点下载」会各打一次 Instagram 直链、各压一次（一张约 0.1~0.4 秒 CPU）。加内存缓存能省掉这一轮，但会把媒体驻留在进程里的时间拉长，目前没做。
 12. **网页版一张图片没有自己的超时和进度条**：隧道卡住时那一张就一直是灰块，最坏要等后端的 300 秒死线到期才变成「没加载出来」。整页只有解析有 45 秒超时。
-13. **重启电脑后要手动起两个窗口**（后端 + 隧道），没有做开机自启：免费隧道的随机域名每次都会变，`config.js` 那一行终究要人改，自动化省不掉这一步。日志 `backend/server.log` 也只追加、不清理，变大直接删。
+13. **重启电脑后仍要起两个窗口**（后端 + 隧道），没做开机自启：免费隧道的随机域名每次都会变，`config.js` 那一行终究要人改，自动化省不掉这一步。省下来的一半已经做了——后端不用粘那串长命令，**双击 `backend\启动后端.bat`** 即可（参数写死在里面，不怕漏 `--no-proxy-headers`）。日志 `backend/server.log` 只追加、不清理，变大直接删。
 14. **下载超时这件事，官方文档只说了一半。** 已查实（[微信官方《网络能力》](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)）：
     - 默认超时 **60 秒**，文档**没写上限**；接口传的 `timeout` 优先于 `app.json` 的 `networkTimeout`。
       本项目两处都写了 600000（10 分钟），是因为隧道上一张 1.8MB 原图按实测 14~60KB/s 要四五分钟，60 秒必被掐断；
